@@ -1,0 +1,22 @@
+[package]
+name = "aperture-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Aperture MCP server — drive recording and editing from an AI agent."
+
+[[bin]]
+name = "aperture-mcp"
+path = "src/main.rs"
+
+[dependencies]
+aperture-core.workspace = true
+aperture-project.workspace = true
+aperture-render.workspace = true
+aperture-capture.workspace = true
+aperture-autozoom.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

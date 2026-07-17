@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+Cargo.lock.orig
+
+# Recording/project scratch output
+/aperture-project/
+*.mp4
+!docs/**/*.mp4

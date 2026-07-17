@@ -1,0 +1,12 @@
+[package]
+name = "aperture-cursor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Aperture cursor smoothing and motion resampling."
+
+[dependencies]
+aperture-core.workspace = true
+serde.workspace = true

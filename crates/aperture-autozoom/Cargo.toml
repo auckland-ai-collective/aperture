@@ -1,0 +1,12 @@
+[package]
+name = "aperture-autozoom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Aperture click/movement-driven automatic zoom engine."
+
+[dependencies]
+aperture-core.workspace = true
+serde.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "aperture-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Aperture offline compositor: turns a non-destructive project into an ffmpeg render."
+
+[dependencies]
+aperture-core.workspace = true
+anyhow.workspace = true
+tracing.workspace = true

@@ -1,0 +1,326 @@
+//! Build the ffmpeg `-filter_complex` graph and full command for a project.
+//!
+//! Pipeline order (matters for correctness):
+//! 1. **Redaction** — applied to the raw source in source coordinates, so the
+//!    obscured regions track the underlying pixels through every camera move
+//!    (spec item 13.5).
+//! 2. **Zoom/pan** — a time-varying `crop` (the virtual camera) then upscale.
+//! 3. **Framing & styling** — background, padding, drop shadow, aspect fit.
+
+use aperture_core::{Background, Codec, Project, Redaction, RedactionStyle};
+
+use crate::viewport::crop_expressions;
+
+/// A ready-to-run ffmpeg invocation (arguments only; `ffmpeg` is the program).
+#[derive(Debug, Clone)]
+pub struct RenderCommand {
+    pub args: Vec<String>,
+}
+
+fn even(v: f64) -> i64 {
+    let mut n = v.round() as i64;
+    if n % 2 != 0 {
+        n += 1;
+    }
+    n.max(2)
+}
+
+/// Escape a commas-and-colons value for an unquoted filtergraph option.
+fn esc(expr: &str) -> String {
+    // Our expressions already escape commas as `\,`; colons don't appear.
+    expr.to_string()
+}
+
+fn enable_clause(r: &Redaction) -> String {
+    match &r.window {
+        Some(w) => format!(":enable=between(t\\,{:.3}\\,{:.3})", w.start, w.end),
+        None => String::new(),
+    }
+}
+
+/// Build the redaction sub-chain, returning `(chain, out_label)`.
+fn redaction_chain(project: &Project) -> (String, String) {
+    if project.redactions.is_empty() {
+        return (String::new(), "0:v".to_string());
+    }
+    let mut chain = String::new();
+    let mut input = "0:v".to_string();
+    for (i, r) in project.redactions.iter().enumerate() {
+        // Clean, colon-free intermediate labels (an input ref like `0:v` must
+        // never appear as a *created* label — the parser reserves `n:v`).
+        let out = format!("red{i}");
+        let a = format!("rsa{i}");
+        let b = format!("rsb{i}");
+        let (x, y, w, h) = (
+            r.region.x as i64,
+            r.region.y as i64,
+            r.region.width.max(2.0) as i64,
+            r.region.height.max(2.0) as i64,
+        );
+        let en = enable_clause(r);
+        match r.style {
+            RedactionStyle::Black => {
+                chain += &format!(
+                    "[{input}]drawbox=x={x}:y={y}:w={w}:h={h}:color=black:t=fill{en}[{out}];"
+                );
+            }
+            RedactionStyle::Blur => {
+                chain += &format!(
+                    "[{input}]split[{a}][{b}];\
+                     [{b}]crop={w}:{h}:{x}:{y},boxblur=20:2[{b}c];\
+                     [{a}][{b}c]overlay={x}:{y}{en}[{out}];"
+                );
+            }
+            RedactionStyle::Pixelate => {
+                let dw = (w / 12).max(1);
+                let dh = (h / 12).max(1);
+                chain += &format!(
+                    "[{input}]split[{a}][{b}];\
+                     [{b}]crop={w}:{h}:{x}:{y},scale={dw}:{dh},scale={w}:{h}:flags=neighbor[{b}c];\
+                     [{a}][{b}c]overlay={x}:{y}{en}[{out}];"
+                );
+            }
+        }
+        input = out;
+    }
+    (chain, input)
+}
+
+/// A generated graph plus any extra ffmpeg inputs it needs (backgrounds etc.).
+pub struct Graph {
+    pub filter_complex: String,
+    /// Extra input argument groups, appended after the source `-i`.
+    pub extra_inputs: Vec<Vec<String>>,
+}
+
+/// Build the complete filter graph for a project.
+pub fn build_graph(project: &Project) -> Graph {
+    let src = project.source.size;
+    let out = project.output.size();
+    let (sw, sh) = (src.width, src.height);
+    let (out_w, out_h) = (out.width, out.height);
+
+    let (red_chain, red_out) = redaction_chain(project);
+    let crop = crop_expressions(project);
+
+    // Virtual camera: crop to the viewport, then upscale back to source res.
+    let cam = format!(
+        "[{red_out}]crop=w={}:h={}:x={}:y={}:exact=1,scale={sw}:{sh},setsar=1[cam];",
+        esc(&crop.w),
+        esc(&crop.h),
+        esc(&crop.x),
+        esc(&crop.y),
+    );
+
+    let mut fc = String::new();
+    fc.push_str(&red_chain);
+    fc.push_str(&cam);
+
+    let mut extra_inputs: Vec<Vec<String>> = Vec::new();
+
+    match &project.style.background {
+        Background::None => {
+            // Cover the whole output frame; no padding/background.
+            fc.push_str(&format!(
+                "[cam]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,\
+                 crop={out_w}:{out_h},setsar=1,format=yuv420p[v]"
+            ));
+        }
+        bg => {
+            // Padding & fitted content on a background layer.
+            let short = out_w.min(out_h) as f64;
+            let mut pad = (short * project.style.padding).round();
+            pad = pad.min(short / 2.0 - 4.0).max(0.0);
+            let content_w = (out_w as f64 - 2.0 * pad).max(2.0);
+            let content_h = (out_h as f64 - 2.0 * pad).max(2.0);
+            let f = (content_w / sw as f64).min(content_h / sh as f64);
+            let scaled_w = even(sw as f64 * f);
+            let scaled_h = even(sh as f64 * f);
+            let off_x = ((out_w as i64 - scaled_w) / 2).max(0);
+            let off_y = ((out_h as i64 - scaled_h) / 2).max(0);
+
+            extra_inputs.push(background_input(bg, out_w, out_h));
+
+            fc.push_str(&format!("[cam]scale={scaled_w}:{scaled_h}[content];"));
+            fc.push_str(&format!("[1:v]scale={out_w}:{out_h},setsar=1[bg];"));
+
+            let shadow = project.style.shadow.clamp(0.0, 1.0);
+            if shadow > 0.0 {
+                let margin = (shadow * 28.0) as i64 + 10;
+                let dy = (shadow * 10.0) as i64;
+                let op = (shadow * 0.55).min(0.8);
+                let bw = scaled_w + 2 * margin;
+                let bh = scaled_h + 2 * margin;
+                // Shadow input: opaque black box, padded transparent, blurred.
+                extra_inputs.push(vec![
+                    "-f".into(),
+                    "lavfi".into(),
+                    "-i".into(),
+                    format!("color=c=black:s={scaled_w}x{scaled_h}"),
+                ]);
+                fc.push_str(&format!(
+                    "[2:v]format=rgba,pad={bw}:{bh}:{margin}:{margin}:color=black@0,\
+                     boxblur={}:1,colorchannelmixer=aa={op:.3}[shadow];",
+                    (margin / 2).max(1)
+                ));
+                let s_x = off_x - margin;
+                let s_y = off_y - margin + dy;
+                fc.push_str(&format!("[bg][shadow]overlay={s_x}:{s_y}[bg2];"));
+                fc.push_str(&format!(
+                    "[bg2][content]overlay={off_x}:{off_y}:shortest=1,format=yuv420p[v]"
+                ));
+            } else {
+                fc.push_str(&format!(
+                    "[bg][content]overlay={off_x}:{off_y}:shortest=1,format=yuv420p[v]"
+                ));
+            }
+        }
+    }
+
+    Graph {
+        filter_complex: fc,
+        extra_inputs,
+    }
+}
+
+fn background_input(bg: &Background, w: u32, h: u32) -> Vec<String> {
+    match bg {
+        Background::Solid { color } => vec![
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            format!("color=c={}:s={w}x{h}", normalize_color(color)),
+        ],
+        Background::Gradient { from, to } => vec![
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            format!(
+                "gradients=s={w}x{h}:c0={}:c1={}:x0=0:y0=0:x1=0:y1={h}",
+                normalize_color(from),
+                normalize_color(to)
+            ),
+        ],
+        Background::Image { path } => {
+            vec!["-loop".into(), "1".into(), "-i".into(), path.display().to_string()]
+        }
+        Background::None => unreachable!("None handled before background_input"),
+    }
+}
+
+/// ffmpeg color syntax accepts `0xRRGGBB` or names; map `#rrggbb` → `0xrrggbb`.
+fn normalize_color(c: &str) -> String {
+    if let Some(hex) = c.strip_prefix('#') {
+        format!("0x{hex}")
+    } else {
+        c.to_string()
+    }
+}
+
+/// Build the full ffmpeg argument list to render `project` to `output`.
+pub fn build_command(project: &Project, output: &str) -> RenderCommand {
+    let graph = build_graph(project);
+    let fps = project.output.fps;
+    let (vcodec, extra): (&str, &[&str]) = match project.output.codec {
+        Codec::H264 => ("libx264", &["-crf", "20", "-preset", "medium"]),
+        Codec::Hevc => ("libx265", &["-crf", "24", "-preset", "medium"]),
+    };
+
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        project.source.video_path.display().to_string(),
+    ];
+    for group in graph.extra_inputs {
+        args.extend(group);
+    }
+    args.extend([
+        "-filter_complex".into(),
+        graph.filter_complex,
+        "-map".into(),
+        "[v]".into(),
+        "-map".into(),
+        "0:a?".into(),
+        "-r".into(),
+        format!("{fps}"),
+        "-c:v".into(),
+        vcodec.into(),
+    ]);
+    args.extend(extra.iter().map(|s| s.to_string()));
+    args.extend([
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        output.to_string(),
+    ]);
+
+    RenderCommand { args }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aperture_core::{Rect, SourceClip, Size, TimeRange};
+
+    fn base() -> Project {
+        let src = SourceClip {
+            video_path: "raw.mp4".into(),
+            events_path: None,
+            size: Size::new(1920, 1080),
+            fps: 60.0,
+            duration: 10.0,
+        };
+        Project::new("t", src)
+    }
+
+    #[test]
+    fn redaction_comes_before_camera() {
+        let mut p = base();
+        p.redactions.push(Redaction {
+            id: "r1".into(),
+            region: Rect::new(100.0, 100.0, 200.0, 80.0),
+            style: RedactionStyle::Blur,
+            window: None,
+        });
+        let g = build_graph(&p);
+        let red_at = g.filter_complex.find("boxblur").unwrap();
+        let cam_at = g.filter_complex.find("crop=w=").unwrap();
+        assert!(red_at < cam_at, "redaction must precede the zoom camera");
+    }
+
+    #[test]
+    fn black_redaction_uses_drawbox_with_window() {
+        let mut p = base();
+        p.redactions.push(Redaction {
+            id: "r1".into(),
+            region: Rect::new(10.0, 20.0, 30.0, 40.0),
+            style: RedactionStyle::Black,
+            window: Some(TimeRange::new(1.0, 2.0)),
+        });
+        let g = build_graph(&p);
+        assert!(g.filter_complex.contains("drawbox"));
+        assert!(g.filter_complex.contains("enable=between(t\\,1.000\\,2.000)"));
+    }
+
+    #[test]
+    fn command_maps_video_and_optional_audio() {
+        let p = base();
+        let cmd = build_command(&p, "out.mp4");
+        assert!(cmd.args.iter().any(|a| a == "0:a?"));
+        assert!(cmd.args.iter().any(|a| a == "[v]"));
+        assert!(cmd.args.iter().any(|a| a == "libx264"));
+        assert_eq!(cmd.args.last().unwrap(), "out.mp4");
+    }
+
+    #[test]
+    fn gradient_background_adds_lavfi_input() {
+        let p = base(); // default style is a gradient
+        let g = build_graph(&p);
+        assert!(g.extra_inputs.iter().flatten().any(|s| s.contains("gradients")));
+    }
+}

@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aperture-core",
+    "crates/aperture-autozoom",
+    "crates/aperture-cursor",
+    "crates/aperture-capture",
+    "crates/aperture-render",
+    "crates/aperture-project",
+    "crates/aperture-cli",
+    "crates/aperture-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/sygnal/aperture"
+authors = ["Aperture contributors"]
+
+[workspace.dependencies]
+# Shared, lean dependency set. Native GPU/whisper backends are added per-crate later.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Internal crates
+aperture-core = { path = "crates/aperture-core", version = "0.1.0" }
+aperture-autozoom = { path = "crates/aperture-autozoom", version = "0.1.0" }
+aperture-cursor = { path = "crates/aperture-cursor", version = "0.1.0" }
+aperture-capture = { path = "crates/aperture-capture", version = "0.1.0" }
+aperture-render = { path = "crates/aperture-render", version = "0.1.0" }
+aperture-project = { path = "crates/aperture-project", version = "0.1.0" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

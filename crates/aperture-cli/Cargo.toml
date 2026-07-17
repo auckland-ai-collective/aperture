@@ -1,0 +1,24 @@
+[package]
+name = "aperture-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Aperture command-line interface — the automation-first entry point."
+
+[[bin]]
+name = "aperture"
+path = "src/main.rs"
+
+[dependencies]
+aperture-core.workspace = true
+aperture-autozoom.workspace = true
+aperture-capture.workspace = true
+aperture-render.workspace = true
+aperture-project.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
