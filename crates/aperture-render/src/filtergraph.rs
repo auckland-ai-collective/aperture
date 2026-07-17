@@ -65,9 +65,13 @@ fn redaction_chain(project: &Project) -> (String, String) {
                 );
             }
             RedactionStyle::Blur => {
+                // boxblur's radius is bounded by the (subsampled) plane size:
+                // for yuv420 chroma the max is ~min(w,h)/4. Scale to the region
+                // and clamp so small redactions don't blow past the limit.
+                let br = (w.min(h) / 4).clamp(1, 60);
                 chain += &format!(
                     "[{input}]split[{a}][{b}];\
-                     [{b}]crop={w}:{h}:{x}:{y},boxblur=20:2[{b}c];\
+                     [{b}]crop={w}:{h}:{x}:{y},boxblur={br}:2[{b}c];\
                      [{a}][{b}c]overlay={x}:{y}{en}[{out}];"
                 );
             }
