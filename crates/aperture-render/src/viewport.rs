@@ -34,6 +34,12 @@ pub fn fit_to_source_aspect(target: Rect, source: Size) -> Rect {
     Rect::new(c.x - vw / 2.0, c.y - vh / 2.0, vw, vh).clamp_inside(source.as_rect())
 }
 
+/// Gaps between holds shorter than this (seconds) are traversed by *panning*
+/// directly from one target to the next at zoom; longer gaps return to the full
+/// frame. This is what makes the motion feel organic instead of pumping the
+/// zoom in and out on every click.
+const PAN_GAP: f64 = 1.3;
+
 fn build_keys(project: &Project) -> Vec<Key> {
     let source = project.source.size;
     let full = source.as_rect();
@@ -50,33 +56,42 @@ fn build_keys(project: &Project) -> Vec<Key> {
         rect: full,
         smooth_in: false,
     }];
-
-    for z in zooms {
-        let target = fit_to_source_aspect(z.target, source);
-        let hold_start = z.range.start + z.transition_in;
-        let hold_end = (z.range.end - z.transition_out).max(hold_start);
-
-        keys.push(Key {
-            t: z.range.start,
-            rect: full,
-            smooth_in: false,
-        });
-        keys.push(Key {
-            t: hold_start,
-            rect: target,
-            smooth_in: true,
-        });
-        keys.push(Key {
-            t: hold_end,
-            rect: target,
-            smooth_in: false,
-        });
-        keys.push(Key {
-            t: z.range.end,
-            rect: full,
-            smooth_in: true,
-        });
+    if zooms.is_empty() {
+        return keys;
     }
+
+    let hold_start = |z: &ZoomSegment| z.range.start + z.transition_in;
+    let hold_end =
+        |z: &ZoomSegment| (z.range.end - z.transition_out).max(z.range.start + z.transition_in);
+
+    // Approach the first target from the resting full frame.
+    let first = zooms[0];
+    let t0 = fit_to_source_aspect(first.target, source);
+    keys.push(Key { t: first.range.start, rect: full, smooth_in: false });
+    keys.push(Key { t: hold_start(first), rect: t0, smooth_in: true });
+    keys.push(Key { t: hold_end(first), rect: t0, smooth_in: false });
+
+    for i in 1..zooms.len() {
+        let prev = zooms[i - 1];
+        let cur = zooms[i];
+        let target = fit_to_source_aspect(cur.target, source);
+        let gap = cur.range.start - prev.range.end;
+
+        if gap <= PAN_GAP {
+            // Glide straight from the previous hold to this one, staying zoomed.
+            keys.push(Key { t: hold_start(cur), rect: target, smooth_in: true });
+        } else {
+            // A real pause: ease back out to full, wait, then zoom in again.
+            keys.push(Key { t: prev.range.end, rect: full, smooth_in: true });
+            keys.push(Key { t: cur.range.start, rect: full, smooth_in: false });
+            keys.push(Key { t: hold_start(cur), rect: target, smooth_in: true });
+        }
+        keys.push(Key { t: hold_end(cur), rect: target, smooth_in: false });
+    }
+
+    // Ease out to the full frame after the final hold.
+    let last = zooms[zooms.len() - 1];
+    keys.push(Key { t: last.range.end, rect: full, smooth_in: true });
     keys
 }
 
@@ -132,6 +147,12 @@ fn bind(expr: &str, time: &str) -> String {
 }
 
 /// Generate `zoompan` z/x/y expressions for a project at the given output fps.
+///
+/// The window is derived from the interpolated **center** and zoom rather than
+/// the top-left corner: `x = center_x - iw/(2·zoom)`. This keeps the frame
+/// centered on the focus point throughout a zoom-in (so corner zooms actually
+/// reach the corner, instead of being pulled toward x=0 as the clamp tightens
+/// with zoom), then clamps so the window never leaves the frame.
 pub fn zoom_expressions(project: &Project, fps: f64) -> ZoomExpr {
     let source = project.source.size;
     let sw = source.width as f64;
@@ -139,14 +160,12 @@ pub fn zoom_expressions(project: &Project, fps: f64) -> ZoomExpr {
     let time = format!("(on/{})", num(fps));
 
     // z = source_width / viewport_width (1.0 = no zoom).
-    let z_body = piecewise(&keys, |r| sw / r.width.max(1.0));
-    let x_body = piecewise(&keys, |r| r.x);
-    let y_body = piecewise(&keys, |r| r.y);
+    let z = bind(&piecewise(&keys, |r| sw / r.width.max(1.0)), &time);
+    let cx = bind(&piecewise(&keys, |r| r.center().x), &time);
+    let cy = bind(&piecewise(&keys, |r| r.center().y), &time);
 
-    // Clamp the window origin so it never leaves the frame (zoompan does not).
-    let z = bind(&z_body, &time);
-    let x = format!("min(max({}\\,0)\\,iw-iw/zoom)", bind(&x_body, &time));
-    let y = format!("min(max({}\\,0)\\,ih-ih/zoom)", bind(&y_body, &time));
+    let x = format!("min(max(({cx})-iw/(2*zoom)\\,0)\\,iw-iw/zoom)");
+    let y = format!("min(max(({cy})-ih/(2*zoom)\\,0)\\,ih-ih/zoom)");
     ZoomExpr { z, x, y }
 }
 
