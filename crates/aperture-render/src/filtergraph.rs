@@ -9,7 +9,7 @@
 
 use aperture_core::{Background, Codec, Project, Redaction, RedactionStyle};
 
-use crate::viewport::crop_expressions;
+use crate::viewport::zoom_expressions;
 
 /// A ready-to-run ffmpeg invocation (arguments only; `ffmpeg` is the program).
 #[derive(Debug, Clone)]
@@ -97,23 +97,34 @@ pub struct Graph {
     pub extra_inputs: Vec<Vec<String>>,
 }
 
-/// Build the complete filter graph for a project.
-pub fn build_graph(project: &Project) -> Graph {
+/// Build the complete filter graph for a project. `fps` is the output frame
+/// rate the camera animation is sampled against (the `zoompan` time base).
+pub fn build_graph(project: &Project, fps: f64) -> Graph {
     let src = project.source.size;
     let out = project.output.size();
     let (sw, sh) = (src.width, src.height);
     let (out_w, out_h) = (out.width, out.height);
 
     let (red_chain, red_out) = redaction_chain(project);
-    let crop = crop_expressions(project);
+    let zoom = zoom_expressions(project, fps);
 
-    // Virtual camera: crop to the viewport, then upscale back to source res.
+    // Cap the camera-stage resolution: the zoomed frame only needs enough detail
+    // to fill the output (with headroom for zoom), so rendering the zoompan stage
+    // at min(source, 2×output height) keeps quality while making a 4K → 480p
+    // preview fast. The window math stays in source pixels (zoompan reads `iw`).
+    let cam_h = (out_h.saturating_mul(2)).min(sh).max(2);
+    let cam_w = {
+        let w = (cam_h as f64 * sw as f64 / sh as f64).round() as u32;
+        w + (w & 1)
+    };
+
+    // Virtual camera: `zoompan` re-evaluates z/x/y every output frame (unlike
+    // `crop`, whose w/h are fixed at init), producing the animated zoom.
     let cam = format!(
-        "[{red_out}]crop=w={}:h={}:x={}:y={}:exact=1,scale={sw}:{sh},setsar=1[cam];",
-        esc(&crop.w),
-        esc(&crop.h),
-        esc(&crop.x),
-        esc(&crop.y),
+        "[{red_out}]zoompan=z={}:x={}:y={}:d=1:s={cam_w}x{cam_h}:fps={fps},setsar=1[cam];",
+        esc(&zoom.z),
+        esc(&zoom.x),
+        esc(&zoom.y),
     );
 
     let mut fc = String::new();
@@ -223,8 +234,8 @@ fn normalize_color(c: &str) -> String {
 
 /// Build the full ffmpeg argument list to render `project` to `output`.
 pub fn build_command(project: &Project, output: &str) -> RenderCommand {
-    let graph = build_graph(project);
     let fps = project.output.fps;
+    let graph = build_graph(project, fps);
     let (vcodec, extra): (&str, &[&str]) = match project.output.codec {
         Codec::H264 => ("libx264", &["-crf", "20", "-preset", "medium"]),
         Codec::Hevc => ("libx265", &["-crf", "24", "-preset", "medium"]),
@@ -271,7 +282,7 @@ pub fn build_command(project: &Project, output: &str) -> RenderCommand {
 /// a fast, low-res preview the UI can play back frame-by-frame. Downscale by
 /// lowering `project.output.height` on a clone before calling this.
 pub fn build_frames_command(project: &Project, out_pattern: &str, fps: f64) -> RenderCommand {
-    let graph = build_graph(project);
+    let graph = build_graph(project, fps);
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-loglevel".into(),
@@ -319,9 +330,9 @@ mod tests {
             style: RedactionStyle::Blur,
             window: None,
         });
-        let g = build_graph(&p);
+        let g = build_graph(&p, 30.0);
         let red_at = g.filter_complex.find("boxblur").unwrap();
-        let cam_at = g.filter_complex.find("crop=w=").unwrap();
+        let cam_at = g.filter_complex.find("zoompan").unwrap();
         assert!(red_at < cam_at, "redaction must precede the zoom camera");
     }
 
@@ -334,7 +345,7 @@ mod tests {
             style: RedactionStyle::Black,
             window: Some(TimeRange::new(1.0, 2.0)),
         });
-        let g = build_graph(&p);
+        let g = build_graph(&p, 30.0);
         assert!(g.filter_complex.contains("drawbox"));
         assert!(g.filter_complex.contains("enable=between(t\\,1.000\\,2.000)"));
     }
@@ -352,7 +363,7 @@ mod tests {
     #[test]
     fn gradient_background_adds_lavfi_input() {
         let p = base(); // default style is a gradient
-        let g = build_graph(&p);
+        let g = build_graph(&p, 30.0);
         assert!(g.extra_inputs.iter().flatten().any(|s| s.contains("gradients")));
     }
 }
