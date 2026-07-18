@@ -3,12 +3,12 @@
 //! On macOS this is where a `CGEvent` tap backend will live (spec B3). Until
 //! then it records nothing so the rest of the pipeline still runs.
 
-use aperture_core::EventStream;
+use aperture_core::{EventStream, Point};
 
 pub struct EventCapture;
 
 impl EventCapture {
-    pub fn start() -> Self {
+    pub fn start(_origin: Point) -> Self {
         tracing::warn!("input-event capture is not implemented on this platform; recording video only");
         EventCapture
     }

@@ -32,7 +32,12 @@ pub struct EventCapture {
 
 impl EventCapture {
     /// Start capturing input events on a background thread.
-    pub fn start() -> Self {
+    ///
+    /// `origin` is the capture area's top-left in virtual-desktop pixels; it is
+    /// subtracted from each cursor sample so positions are relative to the
+    /// recorded video (which starts at that origin), keeping the event stream
+    /// aligned with the frame for the auto-zoom engine.
+    pub fn start(origin: Point) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
 
@@ -54,7 +59,7 @@ impl EventCapture {
                 let mut p = POINT::default();
                 let pos = unsafe {
                     if GetCursorPos(&mut p).is_ok() {
-                        Some(Point::new(p.x as f64, p.y as f64))
+                        Some(Point::new(p.x as f64 - origin.x, p.y as f64 - origin.y))
                     } else {
                         None
                     }

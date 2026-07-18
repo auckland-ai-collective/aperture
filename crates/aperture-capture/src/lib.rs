@@ -57,8 +57,14 @@ impl RecordingSession {
     ) -> Result<Self> {
         let video_path = video_path.as_ref().to_path_buf();
         let events_path = events_path.as_ref().to_path_buf();
+        // The captured video starts at the target's top-left; offset the event
+        // stream by the same origin so clicks line up with the frame.
+        let origin = match &target {
+            CaptureTarget::Region(r) => aperture_core::Point::new(r.x, r.y),
+            _ => aperture_core::Point::new(0.0, 0.0),
+        };
         // Start event capture first so we don't miss input during ffmpeg spin-up.
-        let events = EventCapture::start();
+        let events = EventCapture::start(origin);
         let screen = ScreenCapture::start(target, &video_path, fps)?;
         Ok(Self {
             screen,

@@ -256,23 +256,50 @@ fn frame_cluster(
     }
 }
 
-/// Merge segments that overlap or sit closer than `min_gap_between`.
+/// Resolve overlapping / adjacent segments.
+///
+/// Two segments are only *merged* into one hold when they are close enough in
+/// space that the combined viewport is still a real zoom (its union stays under
+/// a fraction of the frame). Segments that are temporally adjacent but far apart
+/// on screen are kept **separate** — the camera should travel between the two
+/// locations, not zoom out to show both (which, for spread-out clicks, collapses
+/// to the whole frame and looks like no zoom at all). Overlapping time ranges of
+/// unmerged segments are split so they play sequentially.
 fn merge_adjacent(segments: &mut Vec<ZoomSegment>, cfg: &AutoZoomConfig, source: Size) {
     if segments.len() < 2 {
         return;
     }
     let bounds = source.as_rect();
+    // A merged hold may not zoom out past this fraction of the frame.
+    let max_w = source.width as f64 * 0.8;
+    let max_h = source.height as f64 * 0.8;
+
     let mut merged: Vec<ZoomSegment> = Vec::with_capacity(segments.len());
-    for seg in segments.drain(..) {
-        match merged.last_mut() {
-            Some(prev) if seg.range.start - prev.range.end <= cfg.min_gap_between => {
-                // Extend the time range and blend the framing toward a rect
-                // that comfortably contains both viewports.
-                prev.range.end = prev.range.end.max(seg.range.end);
-                prev.target = union(prev.target, seg.target).clamp_inside(bounds);
-                prev.transition_out = seg.transition_out;
+    for mut seg in segments.drain(..) {
+        let mut do_merge = false;
+        if let Some(prev) = merged.last() {
+            if seg.range.start - prev.range.end <= cfg.min_gap_between {
+                let u = union(prev.target, seg.target);
+                do_merge = u.width <= max_w && u.height <= max_h;
             }
-            _ => merged.push(seg),
+        }
+
+        if do_merge {
+            let prev = merged.last_mut().unwrap();
+            prev.range.end = prev.range.end.max(seg.range.end);
+            prev.target = union(prev.target, seg.target).clamp_inside(bounds);
+            prev.transition_out = seg.transition_out;
+        } else {
+            // Keep separate; if the ranges overlap, split at the midpoint so the
+            // camera moves cleanly from one hold to the next.
+            if let Some(prev) = merged.last_mut() {
+                if prev.range.end > seg.range.start {
+                    let mid = (prev.range.end + seg.range.start) * 0.5;
+                    prev.range.end = mid;
+                    seg.range.start = mid;
+                }
+            }
+            merged.push(seg);
         }
     }
     *segments = merged;
@@ -356,6 +383,33 @@ mod tests {
         let t = segs[0].target;
         assert!(t.x >= 0.0 && t.y >= 0.0);
         assert!(t.right() <= 1920.0 + 1e-6 && t.bottom() <= 1080.0 + 1e-6);
+    }
+
+    #[test]
+    fn distant_clusters_close_in_time_do_not_collapse_to_full_frame() {
+        // Two click bursts ~1s apart but in opposite regions of the screen.
+        let s = stream_with(
+            vec![
+                click(2.0, 300.0, 300.0),
+                click(2.2, 320.0, 310.0),
+                click(3.0, 1600.0, 900.0),
+                click(3.2, 1620.0, 910.0),
+            ],
+            8.0,
+        );
+        let segs = generate(&s, &AutoZoomConfig::default());
+        assert!(segs.len() >= 2, "distant clusters should not merge into one");
+        for z in &segs {
+            assert!(
+                z.target.width < 1920.0 && z.target.height < 1080.0,
+                "each segment must stay zoomed in, got {:?}",
+                z.target
+            );
+        }
+        // Ranges must not overlap after splitting.
+        for w in segs.windows(2) {
+            assert!(w[0].range.end <= w[1].range.start + 1e-6);
+        }
     }
 
     #[test]
