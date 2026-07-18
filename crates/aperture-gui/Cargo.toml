@@ -1,0 +1,23 @@
+[package]
+name = "aperture-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Aperture desktop interface (egui/eframe) — record, style, redact, export."
+
+[[bin]]
+name = "aperture-gui"
+path = "src/main.rs"
+
+[dependencies]
+aperture-core.workspace = true
+aperture-autozoom.workspace = true
+aperture-capture.workspace = true
+aperture-render.workspace = true
+aperture-project.workspace = true
+anyhow.workspace = true
+eframe = "0.29"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.15"

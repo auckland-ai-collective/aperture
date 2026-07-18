@@ -27,6 +27,7 @@ layout:
 | `aperture-project` | Shared project-editing operations (used by both front-ends). | Shared |
 | `aperture-cli` | `aperture` — the scriptable command-line front-end. | Shared |
 | `aperture-mcp` | `aperture-mcp` — an MCP server exposing the same ops to agents. | Shared |
+| `aperture-gui` | `aperture-gui` — native egui desktop app (record / edit / style / export). | Shared |
 
 The heavy pieces are backend-agnostic today so the native GPU compositor (wgpu),
 native capture (ScreenCaptureKit / Windows.Graphics.Capture), and whisper.cpp
@@ -64,6 +65,26 @@ background, drop shadow, portrait reframe).
 cargo build
 cargo test        # pure-logic crates are fully unit-tested
 ```
+
+## Desktop app (the interface)
+
+```sh
+cargo run -p aperture-gui        # or run target\release\aperture-gui.exe
+```
+
+A native window opens on **Home**: set a name/fps, pick full-screen or a region,
+and hit **Start recording**. Move the mouse and click around, then **Stop & edit**
+to jump to the editor, where you can:
+
+- watch the **auto-zoom** segments that were generated (blue framing on the
+  preview), and regenerate them with a zoom slider,
+- **drag on the preview** to add blur / pixelate / black **redactions** (they're
+  authored in source pixels, so they survive the camera moves),
+- restyle the **background / padding / shadow**, switch **16:9 / 9:16 / 1:1** and
+  output height, and
+- **Export** to an MP4 (rendered on a background thread) and open it.
+
+Everything the window does is the same engine the CLI and MCP server drive.
 
 ## CLI usage
 
@@ -120,10 +141,11 @@ Example client registration:
 capture (Windows); full-screen/region/window screen capture; auto-zoom engine;
 manual zoom regions; redaction (blur/pixelate/black, survives pan/zoom);
 background/padding/shadow styling; aspect switch (16:9 / 9:16 / 1:1);
-non-destructive save/load; MP4 export up to 4K; CLI + MCP automation.
+non-destructive save/load; MP4 export up to 4K; **desktop app** + CLI + MCP.
 
 **Known gaps / next up:** audio capture (mic + system audio) is not yet wired
 into the ffmpeg graph; the wgpu GPU compositor, native WGC/ScreenCaptureKit
 backends, whisper.cpp captions, cursor compositing (the smoother is built but not
-yet drawn), rounded corners, and the desktop UI are the planned follow-ups. macOS
-capture backends are stubbed behind the shared traits.
+yet drawn), rounded corners, and a live scrubbing preview (the editor shows a
+poster frame today) are the planned follow-ups. macOS capture backends are
+stubbed behind the shared traits.

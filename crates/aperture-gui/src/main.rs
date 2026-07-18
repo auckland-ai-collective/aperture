@@ -1,0 +1,726 @@
+//! Aperture desktop interface.
+//!
+//! A native egui/eframe window over the same engine the CLI and MCP server
+//! drive: record the screen, watch auto-zoom get generated, draw redactions on
+//! a preview, restyle, switch aspect, and export — no terminal required.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use aperture_autozoom::AutoZoomConfig;
+use aperture_capture::{CaptureTarget, RecordingSession};
+use aperture_core::{Aspect, Background, Project, Rect as SRect, RedactionStyle};
+use aperture_project as ops;
+use eframe::egui::{self, Color32, Pos2, Rect as ERect, Sense, Stroke, Vec2};
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1120.0, 780.0])
+            .with_min_inner_size([900.0, 600.0])
+            .with_title("Aperture"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Aperture",
+        options,
+        Box::new(|_cc| Ok(Box::new(ApertureApp::default()))),
+    )
+}
+
+#[derive(PartialEq)]
+enum Screen {
+    Home,
+    Editor,
+}
+
+struct ApertureApp {
+    screen: Screen,
+    status: String,
+
+    // Home / recording
+    project_name: String,
+    fps: f64,
+    use_region: bool,
+    region: [i64; 4],
+    session: Option<RecordingSession>,
+    record_started: Option<Instant>,
+
+    // Editor
+    project: Option<Project>,
+    project_dir: PathBuf,
+    poster: Option<egui::TextureHandle>,
+    source_size: (f64, f64),
+    autozoom_factor: f32,
+    redaction_style: RedactionStyle,
+    draw_start: Option<Pos2>,
+
+    // Style UI mirror
+    bg_mode: u8, // 0 none, 1 solid, 2 gradient
+    solid: [u8; 3],
+    grad_from: [u8; 3],
+    grad_to: [u8; 3],
+    out_height: u32,
+
+    // Export
+    export_rx: Option<Receiver<Result<PathBuf, String>>>,
+    exporting: bool,
+    last_export: Option<PathBuf>,
+}
+
+impl Default for ApertureApp {
+    fn default() -> Self {
+        Self {
+            screen: Screen::Home,
+            status: "Ready.".into(),
+            project_name: "recording".into(),
+            fps: 60.0,
+            use_region: false,
+            region: [0, 0, 1280, 720],
+            session: None,
+            record_started: None,
+            project: None,
+            project_dir: PathBuf::new(),
+            poster: None,
+            source_size: (1920.0, 1080.0),
+            autozoom_factor: 2.0,
+            redaction_style: RedactionStyle::Blur,
+            draw_start: None,
+            bg_mode: 2,
+            solid: [16, 16, 20],
+            grad_from: [30, 27, 75],
+            grad_to: [76, 29, 149],
+            out_height: 1080,
+            export_rx: None,
+            exporting: false,
+            last_export: None,
+        }
+    }
+}
+
+impl eframe::App for ApertureApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_export();
+        if self.exporting || self.session.is_some() {
+            ctx.request_repaint();
+        }
+
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Aperture");
+                ui.label(egui::RichText::new("automation-first screen recorder").weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.screen == Screen::Editor
+                        && ui.button("← New / Home").clicked()
+                        && self.session.is_none()
+                    {
+                        self.screen = Screen::Home;
+                    }
+                });
+            });
+        });
+
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if self.exporting {
+                    ui.spinner();
+                }
+                ui.label(&self.status);
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| match self.screen {
+            Screen::Home => self.home_ui(ui, ctx),
+            Screen::Editor => self.editor_ui(ui, ctx),
+        });
+    }
+}
+
+impl ApertureApp {
+    // ---- Home / recording ------------------------------------------------
+
+    fn home_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space(20.0);
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(520.0);
+
+            if let Some(started) = self.record_started {
+                let secs = started.elapsed().as_secs_f64();
+                ui.add_space(30.0);
+                ui.heading(egui::RichText::new("● Recording").color(Color32::from_rgb(230, 70, 70)));
+                ui.label(format!("{secs:5.1}s"));
+                ui.add_space(16.0);
+                if ui
+                    .add_sized([200.0, 44.0], egui::Button::new("■  Stop & edit"))
+                    .clicked()
+                {
+                    self.stop_recording(ctx);
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Tip: move this window off the area you care about.")
+                        .weak(),
+                );
+                return;
+            }
+
+            ui.heading("New recording");
+            ui.add_space(12.0);
+            egui::Grid::new("rec").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
+                ui.label("Project name");
+                ui.text_edit_singleline(&mut self.project_name);
+                ui.end_row();
+
+                ui.label("Frame rate");
+                ui.add(egui::DragValue::new(&mut self.fps).range(15.0..=120.0).suffix(" fps"));
+                ui.end_row();
+
+                ui.label("Area");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.use_region, false, "Full screen");
+                    ui.selectable_value(&mut self.use_region, true, "Region");
+                });
+                ui.end_row();
+
+                if self.use_region {
+                    ui.label("x, y, w, h");
+                    ui.horizontal(|ui| {
+                        for v in &mut self.region {
+                            ui.add(egui::DragValue::new(v).range(0..=10000));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+
+            ui.add_space(20.0);
+            if ui
+                .add_sized([220.0, 48.0], egui::Button::new("●  Start recording"))
+                .clicked()
+            {
+                self.start_recording(ctx);
+            }
+
+            ui.add_space(24.0);
+            ui.separator();
+            ui.add_space(8.0);
+            if ui.button("Open existing project…").clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.open_project(&dir);
+                }
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Audio isn't captured yet (a known gap); exports are silent for now.",
+                )
+                .weak(),
+            );
+        });
+    }
+
+    fn start_recording(&mut self, ctx: &egui::Context) {
+        let dir = new_project_dir(&self.project_name);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.status = format!("Could not create project folder: {e}");
+            return;
+        }
+        let target = if self.use_region {
+            CaptureTarget::Region(SRect::new(
+                self.region[0] as f64,
+                self.region[1] as f64,
+                self.region[2] as f64,
+                self.region[3] as f64,
+            ))
+        } else {
+            CaptureTarget::FullScreen
+        };
+        match RecordingSession::start(target, dir.join("raw.mp4"), dir.join("events.json"), self.fps)
+        {
+            Ok(session) => {
+                self.project_dir = dir;
+                self.session = Some(session);
+                self.record_started = Some(Instant::now());
+                self.status = "Recording…".into();
+                ctx.request_repaint();
+            }
+            Err(e) => self.status = format!("Failed to start recording: {e:#}"),
+        }
+    }
+
+    fn stop_recording(&mut self, ctx: &egui::Context) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        self.record_started = None;
+        self.status = "Finishing capture…".into();
+
+        let (mut source, _stream) = match session.stop() {
+            Ok(v) => v,
+            Err(e) => {
+                self.status = format!("Recording failed: {e:#}");
+                return;
+            }
+        };
+        source.video_path = PathBuf::from("raw.mp4");
+        source.events_path = Some(PathBuf::from("events.json"));
+
+        let mut project = Project::new(self.project_name.clone(), source);
+        let cfg = AutoZoomConfig {
+            zoom: self.autozoom_factor as f64,
+            ..Default::default()
+        };
+        let n = ops::regenerate_autozoom(&mut project, &self.project_dir, &cfg).unwrap_or(0);
+        let _ = project.save(self.project_dir.join("project.aperture"));
+
+        self.enter_editor(project, ctx);
+        self.status = format!("Recorded and generated {n} auto-zoom(s). Style it, then Export.");
+    }
+
+    fn open_project(&mut self, dir: &Path) {
+        let file = if dir.is_dir() {
+            dir.join("project.aperture")
+        } else {
+            dir.to_path_buf()
+        };
+        match Project::load(&file) {
+            Ok(project) => {
+                self.project_dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
+                self.project_name = project.name.clone();
+                self.enter_editor(project, &egui::Context::default());
+                self.status = format!("Opened {}", file.display());
+            }
+            Err(e) => self.status = format!("Could not open: {e:#}"),
+        }
+    }
+
+    fn enter_editor(&mut self, project: Project, _ctx: &egui::Context) {
+        self.source_size = (project.source.size.width as f64, project.source.size.height as f64);
+        self.out_height = project.output.height;
+        self.load_style_ui(&project);
+        self.poster = None; // regenerated lazily in editor_ui
+        self.project = Some(project);
+        self.screen = Screen::Editor;
+    }
+
+    // ---- Editor ----------------------------------------------------------
+
+    fn editor_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.project.is_none() {
+            ui.label("No project loaded.");
+            return;
+        }
+        self.ensure_poster(ctx);
+
+        egui::SidePanel::right("controls")
+            .resizable(false)
+            .default_width(320.0)
+            .show_inside(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.controls_ui(ui));
+            });
+
+        egui::CentralPanel::default().show_inside(ui, |ui| self.preview_ui(ui));
+    }
+
+    fn controls_ui(&mut self, ui: &mut egui::Ui) {
+        let mut dirty = false;
+
+        ui.add_space(6.0);
+        ui.strong("Auto-zoom");
+        ui.horizontal(|ui| {
+            ui.add(egui::Slider::new(&mut self.autozoom_factor, 1.2..=3.0).text("zoom"));
+        });
+        if ui.button("Regenerate auto-zoom").clicked() {
+            let cfg = AutoZoomConfig {
+                zoom: self.autozoom_factor as f64,
+                ..Default::default()
+            };
+            let dir = self.project_dir.clone();
+            if let Some(p) = self.project.as_mut() {
+                match ops::regenerate_autozoom(p, &dir, &cfg) {
+                    Ok(n) => self.status = format!("{n} auto-zoom segment(s)."),
+                    Err(e) => self.status = format!("Auto-zoom failed: {e:#}"),
+                }
+            }
+            dirty = true;
+        }
+        if let Some(p) = &self.project {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} zoom segment(s) · {} redaction(s)",
+                    p.zooms.len(),
+                    p.redactions.len()
+                ))
+                .weak(),
+            );
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.strong("Redaction");
+        ui.label(egui::RichText::new("Drag on the preview to add.").weak());
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.redaction_style, RedactionStyle::Blur, "Blur");
+            ui.selectable_value(&mut self.redaction_style, RedactionStyle::Pixelate, "Pixelate");
+            ui.selectable_value(&mut self.redaction_style, RedactionStyle::Black, "Black");
+        });
+        let mut remove: Option<usize> = None;
+        if let Some(p) = &self.project {
+            for (i, r) in p.redactions.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{}: {:?} {:.0},{:.0} {:.0}×{:.0}",
+                        r.id, r.style, r.region.x, r.region.y, r.region.width, r.region.height
+                    ));
+                    if ui.small_button("✕").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+        }
+        if let (Some(i), Some(p)) = (remove, self.project.as_mut()) {
+            p.redactions.remove(i);
+            dirty = true;
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.strong("Style");
+        egui::ComboBox::from_label("Background")
+            .selected_text(match self.bg_mode {
+                0 => "None",
+                1 => "Solid",
+                _ => "Gradient",
+            })
+            .show_ui(ui, |ui| {
+                dirty |= ui.selectable_value(&mut self.bg_mode, 0, "None").changed();
+                dirty |= ui.selectable_value(&mut self.bg_mode, 1, "Solid").changed();
+                dirty |= ui.selectable_value(&mut self.bg_mode, 2, "Gradient").changed();
+            });
+        match self.bg_mode {
+            1 => {
+                dirty |= ui.color_edit_button_srgb(&mut self.solid).changed();
+            }
+            2 => {
+                ui.horizontal(|ui| {
+                    dirty |= ui.color_edit_button_srgb(&mut self.grad_from).changed();
+                    ui.label("→");
+                    dirty |= ui.color_edit_button_srgb(&mut self.grad_to).changed();
+                });
+            }
+            _ => {}
+        }
+
+        if let Some(p) = self.project.as_mut() {
+            dirty |= ui
+                .add(egui::Slider::new(&mut p.style.padding, 0.0..=0.2).text("padding"))
+                .changed();
+            dirty |= ui
+                .add(egui::Slider::new(&mut p.style.shadow, 0.0..=1.0).text("shadow"))
+                .changed();
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.strong("Output");
+        if let Some(p) = self.project.as_mut() {
+            ui.horizontal(|ui| {
+                dirty |= ui
+                    .selectable_value(&mut p.output.aspect, Aspect::Landscape, "16:9")
+                    .changed();
+                dirty |= ui
+                    .selectable_value(&mut p.output.aspect, Aspect::Portrait, "9:16")
+                    .changed();
+                dirty |= ui
+                    .selectable_value(&mut p.output.aspect, Aspect::Square, "1:1")
+                    .changed();
+            });
+            egui::ComboBox::from_label("height")
+                .selected_text(format!("{}p", self.out_height))
+                .show_ui(ui, |ui| {
+                    for h in [720u32, 1080, 1440, 2160] {
+                        if ui.selectable_value(&mut self.out_height, h, format!("{h}p")).changed() {
+                            dirty = true;
+                        }
+                    }
+                });
+            p.output.height = self.out_height;
+        }
+
+        ui.add_space(16.0);
+        let can_export = !self.exporting && self.project.is_some();
+        if ui
+            .add_enabled(can_export, egui::Button::new("⬇  Export video…").min_size(Vec2::new(200.0, 40.0)))
+            .clicked()
+        {
+            self.begin_export();
+        }
+        if let Some(out) = self.last_export.clone() {
+            if ui.button(format!("▶ Open {}", out.file_name().unwrap().to_string_lossy())).clicked() {
+                open_file(&out);
+            }
+        }
+
+        if dirty {
+            self.apply_style();
+            self.save();
+        }
+    }
+
+    fn preview_ui(&mut self, ui: &mut egui::Ui) {
+        let (sw, sh) = self.source_size;
+        let avail = ui.available_size();
+        // Fit the source aspect into the available area.
+        let scale = (avail.x / sw as f32).min((avail.y - 8.0) / sh as f32).max(0.05);
+        let size = Vec2::new(sw as f32 * scale, sh as f32 * scale);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+
+        if let Some(tex) = &self.poster {
+            painter.image(
+                tex.id(),
+                rect,
+                ERect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            painter.rect_filled(rect, 0.0, Color32::from_gray(24));
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "preview unavailable",
+                egui::FontId::proportional(16.0),
+                Color32::GRAY,
+            );
+        }
+
+        let to_screen = |x: f64, y: f64| -> Pos2 {
+            Pos2::new(
+                rect.left() + (x / sw) as f32 * rect.width(),
+                rect.top() + (y / sh) as f32 * rect.height(),
+            )
+        };
+
+        // Draw existing zoom targets + redactions.
+        if let Some(p) = &self.project {
+            for z in &p.zooms {
+                let a = to_screen(z.target.x, z.target.y);
+                let b = to_screen(z.target.x + z.target.width, z.target.y + z.target.height);
+                painter.rect_stroke(
+                    ERect::from_min_max(a, b),
+                    0.0,
+                    Stroke::new(1.5, Color32::from_rgb(90, 170, 255)),
+                );
+            }
+            for r in &p.redactions {
+                let a = to_screen(r.region.x, r.region.y);
+                let b = to_screen(r.region.x + r.region.width, r.region.y + r.region.height);
+                let rr = ERect::from_min_max(a, b);
+                painter.rect_filled(rr, 0.0, Color32::from_rgba_unmultiplied(255, 60, 60, 60));
+                painter.rect_stroke(rr, 0.0, Stroke::new(1.5, Color32::from_rgb(255, 80, 80)));
+            }
+        }
+
+        // Drag-to-draw a new redaction.
+        if resp.drag_started() {
+            self.draw_start = resp.interact_pointer_pos();
+        }
+        if let (Some(start), Some(now)) = (self.draw_start, resp.interact_pointer_pos()) {
+            if resp.dragged() {
+                painter.rect_stroke(
+                    ERect::from_two_pos(start, now),
+                    0.0,
+                    Stroke::new(1.5, Color32::WHITE),
+                );
+            }
+        }
+        if resp.drag_stopped() {
+            if let (Some(start), Some(end)) = (self.draw_start.take(), resp.interact_pointer_pos()) {
+                let to_src = |p: Pos2| -> (f64, f64) {
+                    let fx = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+                    let fy = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0) as f64;
+                    (fx * sw, fy * sh)
+                };
+                let (x0, y0) = to_src(start);
+                let (x1, y1) = to_src(end);
+                let region = SRect::new(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs());
+                if region.width > 6.0 && region.height > 6.0 {
+                    let style = self.redaction_style;
+                    if let Some(p) = self.project.as_mut() {
+                        let id = ops::add_redaction(p, region, style, None);
+                        self.status = format!("Added redaction {id}.");
+                    }
+                    self.save();
+                }
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "Blue = auto/manual zoom framing · Red = redaction (drag to add more)",
+            )
+            .weak(),
+        );
+    }
+
+    // ---- helpers ---------------------------------------------------------
+
+    fn ensure_poster(&mut self, ctx: &egui::Context) {
+        if self.poster.is_some() || self.project.is_none() {
+            return;
+        }
+        let dir = self.project_dir.clone();
+        let raw = dir.join("raw.mp4");
+        let png = dir.join("poster.png");
+        if let Some((rgba, w, h)) = extract_poster(&raw, &png) {
+            let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+            self.poster = Some(ctx.load_texture("poster", image, egui::TextureOptions::LINEAR));
+        }
+    }
+
+    fn load_style_ui(&mut self, project: &Project) {
+        match &project.style.background {
+            Background::None => self.bg_mode = 0,
+            Background::Solid { color } => {
+                self.bg_mode = 1;
+                self.solid = hex_to_rgb(color).unwrap_or(self.solid);
+            }
+            Background::Gradient { from, to } => {
+                self.bg_mode = 2;
+                self.grad_from = hex_to_rgb(from).unwrap_or(self.grad_from);
+                self.grad_to = hex_to_rgb(to).unwrap_or(self.grad_to);
+            }
+            Background::Image { .. } => self.bg_mode = 2,
+        }
+    }
+
+    fn apply_style(&mut self) {
+        let bg = match self.bg_mode {
+            0 => Background::None,
+            1 => Background::Solid {
+                color: rgb_to_hex(self.solid),
+            },
+            _ => Background::Gradient {
+                from: rgb_to_hex(self.grad_from),
+                to: rgb_to_hex(self.grad_to),
+            },
+        };
+        if let Some(p) = self.project.as_mut() {
+            p.style.background = bg;
+        }
+    }
+
+    fn save(&self) {
+        if let Some(p) = &self.project {
+            let _ = p.save(self.project_dir.join("project.aperture"));
+        }
+    }
+
+    fn begin_export(&mut self) {
+        if self.project.is_none() {
+            return;
+        }
+        self.apply_style();
+        self.save();
+        let default_name = format!("{}.mp4", self.project_name);
+        let Some(out) = rfd::FileDialog::new()
+            .set_file_name(default_name)
+            .add_filter("MP4 video", &["mp4"])
+            .save_file()
+        else {
+            return;
+        };
+        let resolved =
+            ops::with_resolved_paths(self.project.as_ref().unwrap(), &self.project_dir);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let res = aperture_render::export(&resolved, &out)
+                .map(|_| out.clone())
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        self.export_rx = Some(rx);
+        self.exporting = true;
+        self.status = "Rendering… (ffmpeg)".into();
+    }
+
+    fn poll_export(&mut self) {
+        if let Some(rx) = &self.export_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.exporting = false;
+                self.export_rx = None;
+                match res {
+                    Ok(path) => {
+                        self.status = format!("Exported {}", path.display());
+                        self.last_export = Some(path);
+                    }
+                    Err(e) => self.status = format!("Export failed: {e}"),
+                }
+            }
+        }
+    }
+}
+
+// ---- free functions -------------------------------------------------------
+
+fn new_project_dir(name: &str) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let slug: String = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    PathBuf::from("recordings").join(format!("{slug}-{stamp}"))
+}
+
+/// Extract the first frame to `png` via ffmpeg and decode it to RGBA.
+fn extract_poster(raw: &Path, png: &Path) -> Option<(Vec<u8>, usize, usize)> {
+    if !raw.exists() {
+        return None;
+    }
+    let ok = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(raw)
+        .args(["-frames:v", "1"])
+        .arg(png)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return None;
+    }
+    let img = image::open(png).ok()?.to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    Some((img.into_raw(), w, h))
+}
+
+fn hex_to_rgb(s: &str) -> Option<[u8; 3]> {
+    let h = s.strip_prefix('#').unwrap_or(s);
+    if h.len() != 6 {
+        return None;
+    }
+    Some([
+        u8::from_str_radix(&h[0..2], 16).ok()?,
+        u8::from_str_radix(&h[2..4], 16).ok()?,
+        u8::from_str_radix(&h[4..6], 16).ok()?,
+    ])
+}
+
+fn rgb_to_hex(c: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+}
+
+fn open_file(path: &Path) {
+    // Windows: `cmd /C start "" <path>` opens with the default handler.
+    #[cfg(windows)]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .spawn();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+}
