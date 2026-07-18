@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aperture_autozoom::AutoZoomConfig;
-use aperture_capture::{CaptureTarget, RecordingSession};
+use aperture_capture::{CaptureTarget, MonitorInfo, RecordingSession, WindowInfo};
 use aperture_core::{Aspect, Background, Project, Rect as SRect, RedactionStyle};
 use aperture_project as ops;
 use eframe::egui::{self, Color32, Pos2, Rect as ERect, Sense, Stroke, Vec2};
@@ -42,6 +42,15 @@ enum CenterTab {
     Preview,
 }
 
+/// What the next recording will capture.
+#[derive(PartialEq, Clone, Copy)]
+enum SourceMode {
+    Monitor,
+    Window,
+    Region,
+    Desktop,
+}
+
 /// A rendered low-res preview: a folder of numbered PNG frames.
 #[derive(Clone)]
 struct PreviewClip {
@@ -57,10 +66,21 @@ struct ApertureApp {
     // Home / recording
     project_name: String,
     fps: f64,
-    use_region: bool,
-    region: [i64; 4],
     session: Option<RecordingSession>,
     record_started: Option<Instant>,
+
+    // Source picker
+    source_mode: SourceMode,
+    monitors: Vec<MonitorInfo>,
+    windows_list: Vec<WindowInfo>,
+    selected_monitor: usize,
+    selected_window: Option<usize>,
+    region: [i64; 4],
+    monitor_thumbs: Vec<Option<egui::TextureHandle>>,
+    window_thumbs: std::collections::HashMap<usize, egui::TextureHandle>,
+    requested_window_thumbs: std::collections::HashSet<usize>,
+    thumbs_dir: PathBuf,
+    sources_loaded: bool,
 
     // Editor
     project: Option<Project>,
@@ -101,10 +121,19 @@ impl Default for ApertureApp {
             status: "Ready.".into(),
             project_name: "recording".into(),
             fps: 60.0,
-            use_region: false,
-            region: [0, 0, 1280, 720],
             session: None,
             record_started: None,
+            source_mode: SourceMode::Monitor,
+            monitors: Vec::new(),
+            windows_list: Vec::new(),
+            selected_monitor: 0,
+            selected_window: None,
+            region: [0, 0, 1280, 720],
+            monitor_thumbs: Vec::new(),
+            window_thumbs: std::collections::HashMap::new(),
+            requested_window_thumbs: std::collections::HashSet::new(),
+            thumbs_dir: PathBuf::from("recordings/.thumbs"),
+            sources_loaded: false,
             project: None,
             project_dir: PathBuf::new(),
             poster: None,
@@ -177,7 +206,7 @@ impl ApertureApp {
     fn home_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(20.0);
         ui.vertical_centered(|ui| {
-            ui.set_max_width(520.0);
+            ui.set_max_width(780.0);
 
             if let Some(started) = self.record_started {
                 let secs = started.elapsed().as_secs_f64();
@@ -199,6 +228,8 @@ impl ApertureApp {
                 return;
             }
 
+            self.ensure_sources();
+
             ui.heading("New recording");
             ui.add_space(12.0);
             egui::Grid::new("rec").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
@@ -209,28 +240,18 @@ impl ApertureApp {
                 ui.label("Frame rate");
                 ui.add(egui::DragValue::new(&mut self.fps).range(15.0..=120.0).suffix(" fps"));
                 ui.end_row();
-
-                ui.label("Area");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.use_region, false, "Full screen");
-                    ui.selectable_value(&mut self.use_region, true, "Region");
-                });
-                ui.end_row();
-
-                if self.use_region {
-                    ui.label("x, y, w, h");
-                    ui.horizontal(|ui| {
-                        for v in &mut self.region {
-                            ui.add(egui::DragValue::new(v).range(0..=10000));
-                        }
-                    });
-                    ui.end_row();
-                }
             });
 
+            ui.add_space(12.0);
+            self.source_picker_ui(ui, ctx);
+
             ui.add_space(20.0);
+            let ready = self.source_ready();
             if ui
-                .add_sized([220.0, 48.0], egui::Button::new("●  Start recording"))
+                .add_enabled(
+                    ready,
+                    egui::Button::new("●  Start recording").min_size(Vec2::new(220.0, 48.0)),
+                )
                 .clicked()
             {
                 self.start_recording(ctx);
@@ -259,16 +280,7 @@ impl ApertureApp {
             self.status = format!("Could not create project folder: {e}");
             return;
         }
-        let target = if self.use_region {
-            CaptureTarget::Region(SRect::new(
-                self.region[0] as f64,
-                self.region[1] as f64,
-                self.region[2] as f64,
-                self.region[3] as f64,
-            ))
-        } else {
-            CaptureTarget::FullScreen
-        };
+        let target = self.capture_target();
         match RecordingSession::start(target, dir.join("raw.mp4"), dir.join("events.json"), self.fps)
         {
             Ok(session) => {
@@ -280,6 +292,244 @@ impl ApertureApp {
             }
             Err(e) => self.status = format!("Failed to start recording: {e:#}"),
         }
+    }
+
+    // ---- source picker ---------------------------------------------------
+
+    fn ensure_sources(&mut self) {
+        if !self.sources_loaded {
+            self.refresh_sources();
+        }
+    }
+
+    fn refresh_sources(&mut self) {
+        self.monitors = aperture_capture::list_monitors();
+        self.windows_list = aperture_capture::list_windows();
+        self.monitor_thumbs = vec![None; self.monitors.len()];
+        self.window_thumbs.clear();
+        self.requested_window_thumbs.clear();
+        self.selected_monitor = self
+            .monitors
+            .iter()
+            .position(|m| m.primary)
+            .unwrap_or(0);
+        self.selected_window = None;
+        let _ = std::fs::create_dir_all(&self.thumbs_dir);
+
+        // Grab monitor thumbnails off-thread; the UI loads them as files appear.
+        let dir = self.thumbs_dir.clone();
+        let mons = self.monitors.clone();
+        std::thread::spawn(move || {
+            for m in mons {
+                let _ = aperture_capture::grab_thumbnail(
+                    &CaptureTarget::Region(m.bounds),
+                    dir.join(format!("monitor-{}.png", m.index)),
+                );
+            }
+        });
+        self.sources_loaded = true;
+    }
+
+    fn source_ready(&self) -> bool {
+        match self.source_mode {
+            SourceMode::Monitor => !self.monitors.is_empty(),
+            SourceMode::Window => self.selected_window.is_some(),
+            SourceMode::Region => self.region[2] > 0 && self.region[3] > 0,
+            SourceMode::Desktop => true,
+        }
+    }
+
+    fn capture_target(&self) -> CaptureTarget {
+        match self.source_mode {
+            SourceMode::Monitor => self
+                .monitors
+                .get(self.selected_monitor)
+                .map(|m| CaptureTarget::Region(m.bounds))
+                .unwrap_or(CaptureTarget::FullScreen),
+            SourceMode::Window => match self.selected_window.and_then(|i| self.windows_list.get(i)) {
+                Some(w) => CaptureTarget::Window(w.title.clone()),
+                None => CaptureTarget::FullScreen,
+            },
+            SourceMode::Region => CaptureTarget::Region(SRect::new(
+                self.region[0] as f64,
+                self.region[1] as f64,
+                self.region[2] as f64,
+                self.region[3] as f64,
+            )),
+            SourceMode::Desktop => CaptureTarget::FullScreen,
+        }
+    }
+
+    fn source_picker_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.label("Capture:");
+            ui.selectable_value(&mut self.source_mode, SourceMode::Monitor, "Monitor");
+            ui.selectable_value(&mut self.source_mode, SourceMode::Window, "Window");
+            ui.selectable_value(&mut self.source_mode, SourceMode::Region, "Region");
+            ui.selectable_value(&mut self.source_mode, SourceMode::Desktop, "All monitors");
+            if ui.button("↻").on_hover_text("Re-scan monitors & windows").clicked() {
+                self.refresh_sources();
+            }
+        });
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_height(180.0);
+            match self.source_mode {
+                SourceMode::Monitor => self.monitor_picker_ui(ui, ctx),
+                SourceMode::Window => self.window_picker_ui(ui, ctx),
+                SourceMode::Region => {
+                    ui.horizontal(|ui| {
+                        ui.label("x, y, w, h");
+                        for v in &mut self.region {
+                            ui.add(egui::DragValue::new(v).range(-20000..=20000));
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new("Region is in virtual-desktop pixels.").weak(),
+                    );
+                }
+                SourceMode::Desktop => {
+                    let (w, h) = self.desktop_extent();
+                    ui.label(format!(
+                        "Captures the entire virtual desktop — all monitors ({w}×{h} px)."
+                    ));
+                }
+            }
+        });
+    }
+
+    fn monitor_picker_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.monitors.is_empty() {
+            ui.label("No monitors detected. Click ↻ to re-scan.");
+            return;
+        }
+        // Lazy-load thumbnails as their files appear.
+        let mut pending = false;
+        for i in 0..self.monitors.len() {
+            if self.monitor_thumbs[i].is_none() {
+                let path = self
+                    .thumbs_dir
+                    .join(format!("monitor-{}.png", self.monitors[i].index));
+                match (path.exists(), load_png(ctx, &path)) {
+                    (true, Some(t)) => self.monitor_thumbs[i] = Some(t),
+                    _ => pending = true,
+                }
+            }
+        }
+
+        let mut pick = None;
+        ui.horizontal_wrapped(|ui| {
+            for i in 0..self.monitors.len() {
+                let selected = self.selected_monitor == i;
+                let m = &self.monitors[i];
+                let (mw, mh) = (m.bounds.width as f32, m.bounds.height as f32);
+                let name = m.name.clone();
+                ui.allocate_ui(Vec2::new(200.0, 160.0), |ui| {
+                    ui.vertical_centered(|ui| {
+                        let w = 180.0;
+                        let h = (w * mh / mw.max(1.0)).clamp(60.0, 130.0);
+                        if let Some(Some(tex)) = self.monitor_thumbs.get(i) {
+                            let resp =
+                                ui.add(egui::ImageButton::new(egui::Image::new((tex.id(), Vec2::new(w, h)))));
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    resp.rect,
+                                    4.0,
+                                    Stroke::new(3.0, ACCENT),
+                                );
+                            }
+                            if resp.clicked() {
+                                pick = Some(i);
+                            }
+                        } else if ui
+                            .add_sized([w, h], egui::Button::new("capturing preview…"))
+                            .clicked()
+                        {
+                            pick = Some(i);
+                        }
+                        if ui.selectable_label(selected, name).clicked() {
+                            pick = Some(i);
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(i) = pick {
+            self.selected_monitor = i;
+        }
+        if pending {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    fn window_picker_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.windows_list.is_empty() {
+            ui.label("No windows found. Click ↻ to re-scan.");
+            return;
+        }
+        let mut clicked = None;
+        egui::ScrollArea::vertical()
+            .max_height(200.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (i, w) in self.windows_list.iter().enumerate() {
+                    let sel = self.selected_window == Some(i);
+                    if ui.selectable_label(sel, truncate(&w.title, 70)).clicked() {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = clicked {
+            self.selected_window = Some(i);
+        }
+
+        ui.separator();
+        if let Some(i) = self.selected_window {
+            // Request this window's thumbnail once.
+            if !self.window_thumbs.contains_key(&i) && !self.requested_window_thumbs.contains(&i) {
+                self.requested_window_thumbs.insert(i);
+                let _ = std::fs::create_dir_all(&self.thumbs_dir);
+                let title = self.windows_list[i].title.clone();
+                let path = self.thumbs_dir.join(format!("window-{i}.png"));
+                std::thread::spawn(move || {
+                    let _ = aperture_capture::grab_thumbnail(&CaptureTarget::Window(title), path);
+                });
+            }
+            if !self.window_thumbs.contains_key(&i) {
+                let path = self.thumbs_dir.join(format!("window-{i}.png"));
+                if path.exists() {
+                    if let Some(t) = load_png(ctx, &path) {
+                        self.window_thumbs.insert(i, t);
+                    }
+                }
+            }
+            if let Some(t) = self.window_thumbs.get(&i) {
+                let ts = t.size_vec2();
+                let w = 360.0_f32.min(ts.x);
+                let h = w * ts.y / ts.x.max(1.0);
+                ui.add(egui::Image::new((t.id(), Vec2::new(w, h))));
+            } else {
+                ui.label("Capturing preview…");
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        } else {
+            ui.label("Select a window from the list above.");
+        }
+    }
+
+    fn desktop_extent(&self) -> (i64, i64) {
+        if self.monitors.is_empty() {
+            return (0, 0);
+        }
+        let (mut minx, mut miny, mut maxx, mut maxy) =
+            (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for m in &self.monitors {
+            minx = minx.min(m.bounds.x);
+            miny = miny.min(m.bounds.y);
+            maxx = maxx.max(m.bounds.x + m.bounds.width);
+            maxy = maxy.max(m.bounds.y + m.bounds.height);
+        }
+        ((maxx - minx) as i64, (maxy - miny) as i64)
     }
 
     fn stop_recording(&mut self, ctx: &egui::Context) {
@@ -898,6 +1148,27 @@ fn extract_poster(raw: &Path, png: &Path) -> Option<(Vec<u8>, usize, usize)> {
     let img = image::open(png).ok()?.to_rgba8();
     let (w, h) = (img.width() as usize, img.height() as usize);
     Some((img.into_raw(), w, h))
+}
+
+const ACCENT: Color32 = Color32::from_rgb(90, 170, 255);
+
+/// Decode a PNG file into an egui texture.
+fn load_png(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
+    let img = image::open(path).ok()?.to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let color = egui::ColorImage::from_rgba_unmultiplied([w, h], &img.into_raw());
+    Some(ctx.load_texture("thumb", color, egui::TextureOptions::LINEAR))
+}
+
+/// Trim a string to `max` chars with an ellipsis.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 /// Load preview frame `idx` (0-based; files are 1-based `%05d.png`) as a texture.

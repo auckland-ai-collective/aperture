@@ -106,6 +106,25 @@ fn add_grabber(cmd: &mut Command, target: &CaptureTarget) -> Result<()> {
     Ok(())
 }
 
+/// Grab a single still frame of `target` to `out` (a `.png`). Used by the UI
+/// to preview monitors and windows before recording.
+pub fn grab_thumbnail(target: &CaptureTarget, out: impl AsRef<Path>) -> Result<()> {
+    let out = out.as_ref();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-y").args(["-loglevel", "error"]).args(["-framerate", "10"]);
+    add_grabber(&mut cmd, target)?;
+    cmd.args(["-frames:v", "1"])
+        .arg(out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    let status = cmd.status().context("failed to launch ffmpeg for thumbnail")?;
+    if !status.success() || !out.exists() {
+        bail!("could not grab a thumbnail for the selected source");
+    }
+    Ok(())
+}
+
 /// Probe a media file for its real dimensions, fps, and duration.
 pub fn probe_source(path: impl AsRef<Path>, fallback_fps: f64) -> Result<SourceClip> {
     let path = path.as_ref();

@@ -15,7 +15,9 @@ use anyhow::Result;
 use aperture_core::{EventStream, SourceClip};
 
 pub mod ffmpeg;
-pub use ffmpeg::{probe_source, CaptureTarget, ScreenCapture};
+pub mod screens;
+pub use ffmpeg::{grab_thumbnail, probe_source, CaptureTarget, ScreenCapture};
+pub use screens::{MonitorInfo, WindowInfo};
 
 #[cfg(windows)]
 #[path = "events_win.rs"]
@@ -25,7 +27,16 @@ mod events_impl;
 #[path = "events_stub.rs"]
 mod events_impl;
 
+#[cfg(windows)]
+#[path = "screens_win.rs"]
+mod screens_impl;
+
+#[cfg(not(windows))]
+#[path = "screens_stub.rs"]
+mod screens_impl;
+
 pub use events_impl::EventCapture;
+pub use screens_impl::{list_monitors, list_windows};
 
 /// A live recording: screen video + input events captured together.
 pub struct RecordingSession {

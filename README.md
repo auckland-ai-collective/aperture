@@ -72,9 +72,12 @@ cargo test        # pure-logic crates are fully unit-tested
 cargo run -p aperture-gui        # or run target\release\aperture-gui.exe
 ```
 
-A native window opens on **Home**: set a name/fps, pick full-screen or a region,
-and hit **Start recording**. Move the mouse and click around, then **Stop & edit**
-to jump to the editor, where you can:
+A native window opens on **Home**: set a name/fps, choose **what to capture** —
+a specific **Monitor** (picked from live thumbnails of each display), an
+application **Window** (picked from a list, with a preview of the selection), a
+numeric **Region**, or **All monitors** — and hit **Start recording**. Move the
+mouse and click around, then **Stop & edit** to jump to the editor, where you
+can:
 
 - watch the **auto-zoom** segments that were generated (blue framing on the
   preview), and regenerate them with a zoom slider,
@@ -149,7 +152,9 @@ non-destructive save/load; MP4 export up to 4K; **desktop app** + CLI + MCP.
 **Known gaps / next up:** audio capture (mic + system audio) is not yet wired
 into the ffmpeg graph; the wgpu GPU compositor, native WGC/ScreenCaptureKit
 backends, whisper.cpp captions, cursor compositing (the smoother is built but not
-yet drawn), and rounded corners are the planned follow-ups. The in-app preview
+yet drawn), and rounded corners are the planned follow-ups. Window capture is
+picked from a list today; a live crosshair "hover a window to highlight it"
+overlay is a planned enhancement. The in-app preview
 plays a rendered low-res proxy (fast to build, a few seconds) rather than a
 real-time GPU preview — that live compositor is a later milestone. macOS capture
 backends are stubbed behind the shared traits.
