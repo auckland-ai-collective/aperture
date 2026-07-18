@@ -9,6 +9,7 @@
 //! animates. `zoompan` exposes `on` (output frame index); time is `on/fps`.
 
 use aperture_core::{Project, Rect, Size, ZoomSegment};
+use serde::Serialize;
 
 /// A keyframe of the virtual camera: at `t` seconds the viewport is `rect`.
 #[derive(Debug, Clone, Copy)]
@@ -89,9 +90,25 @@ fn build_keys(project: &Project) -> Vec<Key> {
         keys.push(Key { t: hold_end(cur), rect: target, smooth_in: false });
     }
 
-    // Ease out to the full frame after the final hold.
+    // Always finish on the full frame so the viewer ends seeing the whole
+    // picture. If the last zoom ended before the recording did, ease out
+    // normally and stay full. If the last hold runs to (or past) the end of the
+    // capture, pull it in and ease out over the final stretch so the zoom-out
+    // completes on the last frame instead of being cut off mid-zoom.
     let last = zooms[zooms.len() - 1];
-    keys.push(Key { t: last.range.end, rect: full, smooth_in: true });
+    let dur = project.source.duration;
+    if last.range.end + 1e-3 < dur {
+        keys.push(Key { t: last.range.end, rect: full, smooth_in: true });
+    } else {
+        let outro = 0.5_f64.min(dur * 0.2).max(1e-3);
+        let out_start = (dur - outro).max(0.0);
+        if let Some(k) = keys.last_mut() {
+            if k.t > out_start {
+                k.t = out_start;
+            }
+        }
+        keys.push(Key { t: dur, rect: full, smooth_in: true });
+    }
     keys
 }
 
@@ -125,6 +142,58 @@ fn piecewise(keys: &[Key], pick: impl Fn(Rect) -> f64) -> String {
         expr = format!("if(lt(T\\,{})\\,{seg}\\,{expr})", num(b.t));
     }
     expr
+}
+
+/// One keyframe of the resolved virtual-camera path, for inspection/telemetry.
+/// `kind` labels how the camera arrives at this key relative to the previous
+/// one: `intro`/`zoom-in`, `hold`, `pan`, `zoom-out`, or `start`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CameraKey {
+    pub t: f64,
+    pub zoom: f64,
+    pub center_x: f64,
+    pub center_y: f64,
+    pub kind: &'static str,
+}
+
+/// Resolve the project's zoom timeline into the actual camera keyframes the
+/// renderer animates through (center + zoom over time). This is exactly what
+/// drives the zoompan expressions, exposed for the `analyze` tooling so input
+/// can be examined against the camera's decisions.
+pub fn camera_keys(project: &Project) -> Vec<CameraKey> {
+    let sw = project.source.size.width as f64;
+    let keys = build_keys(project);
+    let mut out = Vec::with_capacity(keys.len());
+    for (i, k) in keys.iter().enumerate() {
+        let zoom = sw / k.rect.width.max(1.0);
+        let prev = if i == 0 { None } else { Some(&keys[i - 1]) };
+        let kind = match prev {
+            None => "start",
+            Some(p) => {
+                let pz = sw / p.rect.width.max(1.0);
+                let dz = zoom - pz;
+                let moved = (p.rect.center().x - k.rect.center().x).abs()
+                    + (p.rect.center().y - k.rect.center().y).abs();
+                if dz.abs() < 1e-3 && moved < 1.0 {
+                    "hold"
+                } else if dz > 1e-3 {
+                    "zoom-in"
+                } else if dz < -1e-3 {
+                    "zoom-out"
+                } else {
+                    "pan"
+                }
+            }
+        };
+        out.push(CameraKey {
+            t: k.t,
+            zoom,
+            center_x: k.rect.center().x,
+            center_y: k.rect.center().y,
+            kind,
+        });
+    }
+    out
 }
 
 /// The three `zoompan` expressions (zoom factor + window top-left over time).
@@ -189,6 +258,24 @@ mod tests {
         let p = Project::new("t", source());
         let e = zoom_expressions(&p, 30.0);
         assert!(e.is_identity(), "z should be constant 1, got {}", e.z);
+    }
+
+    #[test]
+    fn ends_on_full_frame_when_zoom_runs_to_the_end() {
+        let mut p = Project::new("t", source()); // duration 10s
+        p.zooms.push(ZoomSegment {
+            id: "z1".into(),
+            range: TimeRange::new(8.0, 10.0),
+            transition_in: 0.4,
+            transition_out: 0.4,
+            target: Rect::new(0.0, 0.0, 640.0, 360.0),
+            easing: Easing::EaseInOut,
+            auto: true,
+        });
+        let keys = camera_keys(&p);
+        let last = keys.last().unwrap();
+        assert!((last.zoom - 1.0).abs() < 1e-3, "must end zoomed out, got {}", last.zoom);
+        assert!((last.t - 10.0).abs() < 0.6, "must end near duration, got {}", last.t);
     }
 
     #[test]

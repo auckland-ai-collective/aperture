@@ -16,7 +16,7 @@ pub mod filtergraph;
 pub mod viewport;
 
 pub use filtergraph::{build_command, build_frames_command, build_graph, RenderCommand};
-pub use viewport::{fit_to_source_aspect, zoom_expressions};
+pub use viewport::{camera_keys, fit_to_source_aspect, zoom_expressions, CameraKey};
 
 /// Render `project` to `output` (an `.mp4`), running ffmpeg to completion.
 pub fn export(project: &Project, output: impl AsRef<Path>) -> Result<()> {

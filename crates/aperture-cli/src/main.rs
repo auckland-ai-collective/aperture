@@ -43,6 +43,8 @@ enum Command {
     RenderCommand(ExportArgs),
     /// Show a summary of a project.
     Info(ProjectArg),
+    /// Dump input telemetry vs. the camera's decisions (writes analysis.json).
+    Analyze(ProjectArg),
 }
 
 #[derive(Args)]
@@ -186,6 +188,7 @@ fn run() -> Result<()> {
         Command::Export(a) => export(a),
         Command::RenderCommand(a) => render_command(a),
         Command::Info(a) => info(a),
+        Command::Analyze(a) => analyze(a),
     }
 }
 
@@ -333,6 +336,76 @@ fn info(a: ProjectArg) -> Result<()> {
             println!("    - {p}");
         }
     }
+    Ok(())
+}
+
+fn analyze(a: ProjectArg) -> Result<()> {
+    let (project, _file, base) = a.load()?;
+    let stream = ops::load_events(&project, &base)?;
+    let cfg = AutoZoomConfig::default();
+    let (attention, clusters) = aperture_autozoom::analyze_input(&stream, &cfg);
+    let cam = aperture_render::camera_keys(&project);
+
+    let clicks = stream.events.iter().filter(|e| e.is_click()).count();
+    let moves = stream
+        .events
+        .iter()
+        .filter(|e| matches!(e, aperture_core::InputEvent::Move { .. }))
+        .count();
+
+    println!(
+        "Input: {} events — {clicks} clicks, {moves} moves — {:.1}s @ {}×{}",
+        stream.events.len(),
+        stream.duration,
+        stream.source_width,
+        stream.source_height
+    );
+
+    println!("\nAttention clusters ({}):", clusters.len());
+    for (i, c) in clusters.iter().enumerate() {
+        println!(
+            "  #{}: t {:5.1}–{:5.1}  center ({:5.0},{:5.0})  {} pt  spread {:.0}×{:.0}",
+            i + 1,
+            c.first_t,
+            c.last_t,
+            c.center_x,
+            c.center_y,
+            c.points,
+            c.bbox_w,
+            c.bbox_h
+        );
+    }
+
+    println!("\nZoom segments ({}):", project.zooms.len());
+    for z in &project.zooms {
+        let cx = z.target.x + z.target.width / 2.0;
+        let cy = z.target.y + z.target.height / 2.0;
+        let zoom = stream.source_width as f64 / z.target.width.max(1.0);
+        println!(
+            "  {:>7}: t {:5.1}–{:5.1}  center ({:5.0},{:5.0})  {:.2}×",
+            z.id, z.range.start, z.range.end, cx, cy, zoom
+        );
+    }
+
+    println!("\nCamera path ({} keys):", cam.len());
+    for k in &cam {
+        println!(
+            "  t {:6.2}  {:>8}  zoom {:.2}  center ({:5.0},{:5.0})",
+            k.t, k.kind, k.zoom, k.center_x, k.center_y
+        );
+    }
+
+    let report = serde_json::json!({
+        "source": { "width": stream.source_width, "height": stream.source_height, "duration": stream.duration },
+        "input": { "events": stream.events.len(), "clicks": clicks, "moves": moves },
+        "attention": attention,
+        "clusters": clusters,
+        "zooms": project.zooms,
+        "camera_path": cam,
+    });
+    let out = base.join("analysis.json");
+    std::fs::write(&out, serde_json::to_string_pretty(&report)?)?;
+    println!("\n✔ Wrote {}", out.display());
     Ok(())
 }
 

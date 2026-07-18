@@ -137,17 +137,84 @@ pub fn generate(stream: &EventStream, cfg: &AutoZoomConfig) -> Vec<ZoomSegment> 
     segments
 }
 
+/// A recorded attention point, for telemetry/analysis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttentionInfo {
+    pub t: f64,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// A cluster of attention points as the engine grouped them, for analysis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterInfo {
+    pub first_t: f64,
+    pub last_t: f64,
+    pub center_x: f64,
+    pub center_y: f64,
+    pub points: usize,
+    pub bbox_w: f64,
+    pub bbox_h: f64,
+}
+
+/// Re-derive the attention points and clusters the engine would use, so a
+/// recording's input can be examined against the zooms it produced.
+pub fn analyze_input(
+    stream: &EventStream,
+    cfg: &AutoZoomConfig,
+) -> (Vec<AttentionInfo>, Vec<ClusterInfo>) {
+    let attention = collect_attention(stream, cfg);
+    let diag = ((stream.source_width as f64).powi(2) + (stream.source_height as f64).powi(2)).sqrt();
+    let merge_radius = diag * cfg.merge_radius_frac;
+    let clusters = cluster(&attention, cfg.merge_gap, merge_radius);
+
+    let att = attention
+        .iter()
+        .map(|a| AttentionInfo {
+            t: a.t,
+            x: a.pos.x,
+            y: a.pos.y,
+        })
+        .collect();
+    let ci = clusters
+        .iter()
+        .map(|c| {
+            let center = c.centroid();
+            let bbox = c.bbox();
+            ClusterInfo {
+                first_t: c.first_t,
+                last_t: c.last_t,
+                center_x: center.x,
+                center_y: center.y,
+                points: c.points.len(),
+                bbox_w: bbox.width,
+                bbox_h: bbox.height,
+            }
+        })
+        .collect();
+    (att, ci)
+}
+
 /// Build the list of attention points from clicks (+ optional dwell).
+///
+/// Points outside the captured frame are dropped: on a multi-monitor setup the
+/// cursor can click on another display, and those coordinates fall outside the
+/// recording — they must not create phantom zooms at the frame edge.
 fn collect_attention(stream: &EventStream, cfg: &AutoZoomConfig) -> Vec<Attention> {
+    let w = stream.source_width as f64;
+    let h = stream.source_height as f64;
+    let on_screen = |a: &Attention| a.pos.x >= 0.0 && a.pos.x <= w && a.pos.y >= 0.0 && a.pos.y <= h;
+
     let mut pts: Vec<Attention> = stream
         .clicks()
         .filter_map(|e| e.position().map(|pos| Attention { t: e.time(), pos }))
+        .filter(on_screen)
         .collect();
 
     if cfg.use_dwell && pts.is_empty() {
         // Only fall back to dwell when there are no clicks at all, to avoid
         // fighting the click-driven zooms.
-        pts.extend(detect_dwell(stream, cfg));
+        pts.extend(detect_dwell(stream, cfg).into_iter().filter(on_screen));
     }
 
     pts.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
@@ -270,9 +337,13 @@ fn merge_adjacent(segments: &mut Vec<ZoomSegment>, cfg: &AutoZoomConfig, source:
         return;
     }
     let bounds = source.as_rect();
-    // A merged hold may not zoom out past this fraction of the frame.
-    let max_w = source.width as f64 * 0.8;
-    let max_h = source.height as f64 * 0.8;
+    // Only fuse two neighbouring clusters into one hold when the combined
+    // viewport stays a punchy zoom (<= 55% of the frame ≈ 1.8×+). Clusters far
+    // enough apart that fusing would zoom out are instead left separate, so the
+    // camera *pans* between them at full zoom rather than settling on a
+    // zoomed-out compromise centre where the user never actually clicked.
+    let max_w = source.width as f64 * 0.55;
+    let max_h = source.height as f64 * 0.55;
 
     let mut merged: Vec<ZoomSegment> = Vec::with_capacity(segments.len());
     for mut seg in segments.drain(..) {
@@ -410,6 +481,19 @@ mod tests {
         for w in segs.windows(2) {
             assert!(w[0].range.end <= w[1].range.start + 1e-6);
         }
+    }
+
+    #[test]
+    fn off_screen_clicks_are_ignored() {
+        // A click on another monitor (x beyond the captured 1920 frame) must
+        // not create a zoom.
+        let s = stream_with(
+            vec![click(2.0, 500.0, 400.0), click(2.3, 5000.0, 400.0)],
+            8.0,
+        );
+        let segs = generate(&s, &AutoZoomConfig::default());
+        assert_eq!(segs.len(), 1, "off-screen click should be dropped");
+        assert!(segs[0].target.right() <= 1920.0 + 1e-6);
     }
 
     #[test]

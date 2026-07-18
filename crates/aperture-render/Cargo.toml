@@ -11,3 +11,4 @@ description = "Aperture offline compositor: turns a non-destructive project into
 aperture-core.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
+serde.workspace = true
