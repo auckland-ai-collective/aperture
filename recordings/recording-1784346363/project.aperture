@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "name": "recording",
+  "source": {
+    "video_path": "raw.mp4",
+    "events_path": "events.json",
+    "size": {
+      "width": 1280,
+      "height": 720
+    },
+    "fps": 60.0,
+    "duration": 7.8
+  },
+  "timeline": {
+    "keep": [],
+    "speed": []
+  },
+  "zooms": [
+    {
+      "id": "auto-1",
+      "range": {
+        "start": 3.2028939,
+        "end": 4.6528939000000005
+      },
+      "transition_in": 0.45,
+      "transition_out": 0.45,
+      "target": {
+        "x": 640.0,
+        "y": 360.0,
+        "width": 640.0,
+        "height": 360.0
+      },
+      "easing": "ease-in-out",
+      "auto": true
+    }
+  ],
+  "redactions": [
+    {
+      "id": "r1",
+      "region": {
+        "x": 205.5555534362793,
+        "y": 145.0000262260437,
+        "width": 394.4444465637207,
+        "height": 39.99999761581421
+      },
+      "style": "blur"
+    }
+  ],
+  "style": {
+    "background": {
+      "type": "gradient",
+      "from": "#1e1b4b",
+      "to": "#4c1d95"
+    },
+    "padding": 0.06,
+    "corner_radius": 16.0,
+    "shadow": 0.5
+  },
+  "output": {
+    "aspect": "landscape",
+    "height": 1080,
+    "fps": 30.0,
+    "codec": "h264"
+  }
+}

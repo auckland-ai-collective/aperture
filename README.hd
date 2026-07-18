@@ -1,0 +1,117 @@
+---
+id: 0DlM8NmfxhQNE5vumfk2F9
+version: 1
+title: Aperture — How It Works
+description: The mental model and workflow for recording with Aperture — capture your real work, let your clicks drive the automatic camera, then polish and export.
+date: 2026-07-18
+tags: [aperture, workflow, screen-recording]
+---
+
+<h1>Aperture — How It Works</h1>
+
+<p><strong>Aperture is not where you do your work. It is a camera crew that films
+you working in your other apps, then edits the footage automatically.</strong>
+You never touch a timeline or set a keyframe — your natural mouse movement and
+clicks are the signal that drives the camera.</p>
+
+<p>There are two phases: <strong>Capture</strong> (you perform your real task) and
+<strong>Edit</strong> (Aperture polishes it and you tweak).</p>
+
+<section>
+  <h2>Phase 1 — Capture</h2>
+  <p>This is where you do the actual thing you want to show. Aperture records your
+  screen in the background, like OBS or QuickTime.</p>
+  <ol>
+    <li>Open Aperture, choose what to capture (full screen or a region), and click
+    <kbd>● Start recording</kbd>.</li>
+    <li><strong>Leave Aperture alone and go do your task</strong> in whatever app
+    you are demonstrating — a web app, a dashboard, a code change, anything.</li>
+    <li>As you work, your real mouse — every move and click — is recorded as a
+    separate, timestamped data stream <em>alongside</em> the video.</li>
+    <li>When you are done, come back and click <kbd>■ Stop &amp; edit</kbd>.</li>
+  </ol>
+
+  <aside>
+    <p><strong>The key idea:</strong> your clicks drive the camera. You are not
+    performing <em>for</em> a camera or steering a zoom by hand. You simply click
+    on the things you are actually interacting with, and Aperture treats
+    “where you clicked” as “where the viewer should be looking.” Your normal
+    interaction <em>is</em> the keyframe data — which is why you never open a
+    timeline.</p>
+  </aside>
+</section>
+
+<section>
+  <h2>Phase 2 — Edit</h2>
+  <p>Back in Aperture, the automatic zooms are <strong>already generated</strong>
+  (the blue framing boxes on the preview). From here you optionally:</p>
+  <ul>
+    <li>tune the zoom strength, or regenerate the auto-zoom;</li>
+    <li><strong>drag on the preview</strong> to blur, pixelate, or black out
+    anything sensitive (an API key, a client name) — the redaction sticks to that
+    content even as the camera zooms and pans over it;</li>
+    <li>pick a background, padding, and shadow, and choose an aspect ratio
+    (16:9 for YouTube, 9:16 for a Reel, 1:1 for a square post);</li>
+    <li><strong>Export</strong> the finished MP4.</li>
+  </ul>
+  <p>Nothing is baked into your raw recording — every effect is a non-destructive
+  layer on top, so you can restyle or re-export at any time.</p>
+</section>
+
+<section>
+  <h2>A concrete example</h2>
+  <p>You want a 60-second demo of your web app. During capture you simply use it:
+  click <strong>Login</strong> (top-right), fill the form (center), click
+  <strong>Submit</strong>, then open the <strong>Settings</strong> panel (left).
+  You did nothing but operate your own app.</p>
+  <p>When you hit stop, Aperture has already produced a smooth zoom into the
+  top-right for the login, a pan and zoom to the center for the form, then a glide
+  over to the settings panel — all eased, on a styled background. That is the
+  payoff of the automation-first approach.</p>
+</section>
+
+<section>
+  <h2>At a glance</h2>
+  <table>
+    <thead>
+      <tr>
+        <th scope="col">Phase</th>
+        <th scope="col">Where you are</th>
+        <th scope="col">What you do</th>
+        <th scope="col">What Aperture does</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Capture</strong></td>
+        <td>In your other apps</td>
+        <td>Perform your task; click on what you are showing</td>
+        <td>Records the screen + your click/move stream</td>
+      </tr>
+      <tr>
+        <td><strong>Edit</strong></td>
+        <td>Back in Aperture</td>
+        <td>Redact, restyle, choose aspect, tweak zooms</td>
+        <td>Auto-generates zooms; composites and exports the polished video</td>
+      </tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2>One practical tip</h2>
+  <p>Today, recording captures your <em>entire</em> desktop and the Aperture window
+  stays on screen, so during Capture you will want to move Aperture out of the way
+  — or record a specific region instead of the full screen. A global start/stop
+  hotkey and auto-hiding the window while recording are planned so Aperture stays
+  out of your shot.</p>
+</section>
+
+<section>
+  <h2>Getting better zooms</h2>
+  <p>Because the camera follows your clicks, a little deliberateness helps: click
+  on the thing you are talking about, rather than clicking far away and then moving
+  to it. Clustered clicks in one area become a single confident hold; clicks that
+  jump across the screen become separate camera moves. You do not have to perform —
+  just interact where the attention should be.</p>
+</section>
