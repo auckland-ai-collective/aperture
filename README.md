@@ -81,7 +81,10 @@ to jump to the editor, where you can:
 - **drag on the preview** to add blur / pixelate / black **redactions** (they're
   authored in source pixels, so they survive the camera moves),
 - restyle the **background / padding / shadow**, switch **16:9 / 9:16 / 1:1** and
-  output height, and
+  output height,
+- flip to the **Preview** tab to **play a low-res proxy of the exact final
+  render** (zoom, redaction, styling — everything) with play/pause and a
+  scrubber, before committing to a full export, and
 - **Export** to an MP4 (rendered on a background thread) and open it.
 
 Everything the window does is the same engine the CLI and MCP server drive.
@@ -146,6 +149,7 @@ non-destructive save/load; MP4 export up to 4K; **desktop app** + CLI + MCP.
 **Known gaps / next up:** audio capture (mic + system audio) is not yet wired
 into the ffmpeg graph; the wgpu GPU compositor, native WGC/ScreenCaptureKit
 backends, whisper.cpp captions, cursor compositing (the smoother is built but not
-yet drawn), rounded corners, and a live scrubbing preview (the editor shows a
-poster frame today) are the planned follow-ups. macOS capture backends are
-stubbed behind the shared traits.
+yet drawn), and rounded corners are the planned follow-ups. The in-app preview
+plays a rendered low-res proxy (fast to build, a few seconds) rather than a
+real-time GPU preview — that live compositor is a later milestone. macOS capture
+backends are stubbed behind the shared traits.

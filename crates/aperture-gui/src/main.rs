@@ -36,6 +36,20 @@ enum Screen {
     Editor,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum CenterTab {
+    Edit,
+    Preview,
+}
+
+/// A rendered low-res preview: a folder of numbered PNG frames.
+#[derive(Clone)]
+struct PreviewClip {
+    dir: PathBuf,
+    frame_count: usize,
+    fps: f64,
+}
+
 struct ApertureApp {
     screen: Screen,
     status: String,
@@ -68,6 +82,16 @@ struct ApertureApp {
     export_rx: Option<Receiver<Result<PathBuf, String>>>,
     exporting: bool,
     last_export: Option<PathBuf>,
+
+    // Preview player
+    center_tab: CenterTab,
+    preview: Option<PreviewClip>,
+    building_preview: bool,
+    preview_rx: Option<Receiver<Result<PreviewClip, String>>>,
+    playing: bool,
+    play_pos: f64,
+    last_tick: Option<Instant>,
+    cur_frame: Option<(usize, egui::TextureHandle)>,
 }
 
 impl Default for ApertureApp {
@@ -96,6 +120,14 @@ impl Default for ApertureApp {
             export_rx: None,
             exporting: false,
             last_export: None,
+            center_tab: CenterTab::Edit,
+            preview: None,
+            building_preview: false,
+            preview_rx: None,
+            playing: false,
+            play_pos: 0.0,
+            last_tick: None,
+            cur_frame: None,
         }
     }
 }
@@ -103,7 +135,8 @@ impl Default for ApertureApp {
 impl eframe::App for ApertureApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_export();
-        if self.exporting || self.session.is_some() {
+        self.poll_preview();
+        if self.exporting || self.building_preview || self.playing || self.session.is_some() {
             ctx.request_repaint();
         }
 
@@ -320,7 +353,17 @@ impl ApertureApp {
                 egui::ScrollArea::vertical().show(ui, |ui| self.controls_ui(ui));
             });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| self.preview_ui(ui));
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.center_tab, CenterTab::Edit, "✎ Edit");
+                ui.selectable_value(&mut self.center_tab, CenterTab::Preview, "▶ Preview");
+            });
+            ui.separator();
+            match self.center_tab {
+                CenterTab::Edit => self.edit_canvas_ui(ui),
+                CenterTab::Preview => self.player_ui(ui, ctx),
+            }
+        });
     }
 
     fn controls_ui(&mut self, ui: &mut egui::Ui) {
@@ -468,7 +511,7 @@ impl ApertureApp {
         }
     }
 
-    fn preview_ui(&mut self, ui: &mut egui::Ui) {
+    fn edit_canvas_ui(&mut self, ui: &mut egui::Ui) {
         let (sw, sh) = self.source_size;
         let avail = ui.available_size();
         // Fit the source aspect into the available area.
@@ -563,6 +606,165 @@ impl ApertureApp {
             )
             .weak(),
         );
+    }
+
+    // ---- preview player --------------------------------------------------
+
+    fn player_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let label = if self.preview.is_some() {
+                "↻ Rebuild preview"
+            } else {
+                "Build preview"
+            };
+            if ui
+                .add_enabled(!self.building_preview, egui::Button::new(label))
+                .clicked()
+            {
+                self.build_preview();
+            }
+            if self.building_preview {
+                ui.spinner();
+                ui.label("Rendering proxy…");
+            } else {
+                ui.label(
+                    egui::RichText::new("Low-res proxy of the exact final render").weak(),
+                );
+            }
+        });
+        ui.separator();
+
+        let Some(clip) = self.preview.clone() else {
+            if !self.building_preview {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.label("No preview yet.");
+                    ui.label(
+                        egui::RichText::new("Click “Build preview” to render and play it here.")
+                            .weak(),
+                    );
+                });
+            }
+            return;
+        };
+        if clip.frame_count == 0 {
+            ui.label("Preview produced no frames.");
+            return;
+        }
+
+        let dur = self.project.as_ref().map(|p| p.source.duration).unwrap_or(0.0);
+
+        // Advance the playback clock.
+        if self.playing {
+            let now = Instant::now();
+            if let Some(prev) = self.last_tick {
+                self.play_pos += now.duration_since(prev).as_secs_f64();
+            }
+            self.last_tick = Some(now);
+            if self.play_pos >= dur {
+                self.play_pos = dur;
+                self.playing = false;
+            }
+        } else {
+            self.last_tick = None;
+        }
+
+        // Pick + lazily load the current frame.
+        let idx = ((self.play_pos * clip.fps) as usize).min(clip.frame_count - 1);
+        if self.cur_frame.as_ref().map(|(i, _)| *i) != Some(idx) {
+            if let Some(tex) = load_frame(ctx, &clip.dir, idx) {
+                self.cur_frame = Some((idx, tex));
+            }
+        }
+
+        // Draw the frame, fit to the available area.
+        if let Some((_, tex)) = &self.cur_frame {
+            let ts = tex.size_vec2();
+            let avail = ui.available_size();
+            let scale = (avail.x / ts.x).min((avail.y - 48.0) / ts.y).max(0.05);
+            let size = ts * scale;
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Image::new((tex.id(), size)));
+            });
+        }
+
+        // Transport controls.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let sym = if self.playing { "⏸" } else { "▶" };
+            if ui.button(sym).clicked() {
+                if self.play_pos >= dur {
+                    self.play_pos = 0.0;
+                }
+                self.playing = !self.playing;
+                self.last_tick = None;
+            }
+            let mut pos = self.play_pos;
+            if ui
+                .add(egui::Slider::new(&mut pos, 0.0..=dur.max(0.001)).show_value(false))
+                .changed()
+            {
+                self.play_pos = pos;
+                self.playing = false;
+            }
+            ui.label(format!("{:.1} / {:.1}s", self.play_pos, dur));
+        });
+    }
+
+    fn build_preview(&mut self) {
+        if self.project.is_none() {
+            return;
+        }
+        self.apply_style();
+        self.save();
+
+        let dir = self.project_dir.join("preview");
+        let _ = std::fs::create_dir_all(&dir);
+        clear_pngs(&dir);
+
+        let project = self.project.as_ref().unwrap();
+        let mut proxy = ops::with_resolved_paths(project, &self.project_dir);
+        proxy.output.height = proxy.output.height.min(480);
+        let fps = (project.output.fps.min(24.0)).max(1.0);
+        let pattern = dir.join("%05d.png").display().to_string();
+
+        let (tx, rx) = channel();
+        let dir_for_thread = dir.clone();
+        std::thread::spawn(move || {
+            let res = aperture_render::export_frames(&proxy, &pattern, fps)
+                .map(|_| PreviewClip {
+                    frame_count: count_pngs(&dir_for_thread),
+                    dir: dir_for_thread,
+                    fps,
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+
+        self.preview_rx = Some(rx);
+        self.building_preview = true;
+        self.preview = None;
+        self.cur_frame = None;
+        self.play_pos = 0.0;
+        self.playing = false;
+        self.status = "Building preview…".into();
+    }
+
+    fn poll_preview(&mut self) {
+        if let Some(rx) = &self.preview_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.building_preview = false;
+                self.preview_rx = None;
+                match res {
+                    Ok(clip) => {
+                        self.status = format!("Preview ready ({} frames).", clip.frame_count);
+                        self.preview = Some(clip);
+                    }
+                    Err(e) => self.status = format!("Preview failed: {e}"),
+                }
+            }
+        }
     }
 
     // ---- helpers ---------------------------------------------------------
@@ -696,6 +898,35 @@ fn extract_poster(raw: &Path, png: &Path) -> Option<(Vec<u8>, usize, usize)> {
     let img = image::open(png).ok()?.to_rgba8();
     let (w, h) = (img.width() as usize, img.height() as usize);
     Some((img.into_raw(), w, h))
+}
+
+/// Load preview frame `idx` (0-based; files are 1-based `%05d.png`) as a texture.
+fn load_frame(ctx: &egui::Context, dir: &Path, idx: usize) -> Option<egui::TextureHandle> {
+    let path = dir.join(format!("{:05}.png", idx + 1));
+    let img = image::open(&path).ok()?.to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let color = egui::ColorImage::from_rgba_unmultiplied([w, h], &img.into_raw());
+    Some(ctx.load_texture("preview-frame", color, egui::TextureOptions::LINEAR))
+}
+
+fn count_pngs(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn clear_pngs(dir: &Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.path().extension().is_some_and(|x| x == "png") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 fn hex_to_rgb(s: &str) -> Option<[u8; 3]> {

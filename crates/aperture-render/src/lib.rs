@@ -15,7 +15,7 @@ use aperture_core::Project;
 pub mod filtergraph;
 pub mod viewport;
 
-pub use filtergraph::{build_command, build_graph, RenderCommand};
+pub use filtergraph::{build_command, build_frames_command, build_graph, RenderCommand};
 pub use viewport::{crop_expressions, fit_to_source_aspect};
 
 /// Render `project` to `output` (an `.mp4`), running ffmpeg to completion.
@@ -42,6 +42,26 @@ pub fn export(project: &Project, output: impl AsRef<Path>) -> Result<()> {
 
     if !status.success() {
         bail!("ffmpeg render failed (exit {:?})", status.code());
+    }
+    Ok(())
+}
+
+/// Render the project to an image sequence at `out_pattern` (e.g.
+/// `dir/%05d.png`) and `fps`. Used for the UI's low-res preview player.
+pub fn export_frames(project: &Project, out_pattern: &str, fps: f64) -> Result<()> {
+    if !project.source.video_path.exists() {
+        bail!(
+            "source video not found: {}",
+            project.source.video_path.display()
+        );
+    }
+    let cmd = build_frames_command(project, out_pattern, fps);
+    let status = Command::new("ffmpeg")
+        .args(&cmd.args)
+        .status()
+        .context("failed to launch ffmpeg — is it on PATH?")?;
+    if !status.success() {
+        bail!("ffmpeg preview render failed (exit {:?})", status.code());
     }
     Ok(())
 }

@@ -266,6 +266,34 @@ pub fn build_command(project: &Project, output: &str) -> RenderCommand {
     RenderCommand { args }
 }
 
+/// Build an ffmpeg command that renders the project to an **image sequence**
+/// (e.g. `dir/%05d.png`) at `fps`, instead of an encoded video. Used to produce
+/// a fast, low-res preview the UI can play back frame-by-frame. Downscale by
+/// lowering `project.output.height` on a clone before calling this.
+pub fn build_frames_command(project: &Project, out_pattern: &str, fps: f64) -> RenderCommand {
+    let graph = build_graph(project);
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        project.source.video_path.display().to_string(),
+    ];
+    for group in graph.extra_inputs {
+        args.extend(group);
+    }
+    args.extend([
+        "-filter_complex".into(),
+        graph.filter_complex,
+        "-map".into(),
+        "[v]".into(),
+        "-r".into(),
+        format!("{fps}"),
+        out_pattern.to_string(),
+    ]);
+    RenderCommand { args }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,6 +3,13 @@
 Cargo.lock.orig
 
 # Recording/project scratch output
+/recordings/
 /aperture-project/
+aperture-project-*/
+# Generated project artifacts anywhere (raw capture, event stream, preview frames)
+**/raw.mp4
+**/events.json
+**/poster.png
+**/preview/
 *.mp4
 !docs/**/*.mp4
