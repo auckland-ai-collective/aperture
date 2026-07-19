@@ -68,6 +68,8 @@ pub struct EventsReport {
     pub count: usize,
     pub clicks: usize,
     pub moves: usize,
+    /// Keystrokes captured (category only — never the characters typed).
+    pub keys: usize,
     pub first_t: f64,
     pub last_t: f64,
     /// Duration the event stream was clamped to (= video duration).
@@ -256,6 +258,11 @@ fn build_telemetry(
         .iter()
         .filter(|e| matches!(e, InputEvent::Move { .. }))
         .count();
+    let keys = stream
+        .events
+        .iter()
+        .filter(|e| matches!(e, InputEvent::KeyDown { .. }))
+        .count();
     let first_t = stream.events.first().map(event_time).unwrap_or(0.0);
     let last_t = stream.events.last().map(event_time).unwrap_or(0.0);
 
@@ -279,6 +286,7 @@ fn build_telemetry(
             count: stream.events.len(),
             clicks,
             moves,
+            keys,
             first_t,
             last_t,
             duration: stream.duration,

@@ -25,6 +25,32 @@ const VK_RBUTTON: i32 = 0x02;
 const VK_MBUTTON: i32 = 0x04;
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
 
+/// Coarse, **non-sensitive** category for a virtual-key code, or `None` for keys
+/// we don't treat as typing (modifiers, function keys, mouse buttons, etc.).
+///
+/// We deliberately record only the category — never which character — so the
+/// event stream signals *that* the user typed and *when*, without ever
+/// persisting the actual text (passwords, messages, …). That's all the auto-zoom
+/// engine needs, and it keeps `events.json` from becoming a keylog.
+fn key_category(vk: i32) -> Option<&'static str> {
+    match vk {
+        0x08 => Some("backspace"),
+        0x09 => Some("tab"),
+        0x0D => Some("enter"),
+        0x1B => Some("escape"),
+        0x20 => Some("space"),
+        0x2E => Some("delete"),
+        0x21..=0x28 => Some("nav"), // PageUp/Down, End, Home, arrows
+        0x30..=0x39 => Some("char"), // 0-9
+        0x41..=0x5A => Some("char"), // A-Z
+        0x60..=0x69 => Some("char"), // numpad 0-9
+        0x6A..=0x6F => Some("char"), // numpad operators
+        0xBA..=0xC0 => Some("char"), // OEM ;=,-./`
+        0xDB..=0xDF => Some("char"), // OEM []\'
+        _ => None,
+    }
+}
+
 pub struct EventCapture {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<Vec<InputEvent>>>,
@@ -51,6 +77,11 @@ impl EventCapture {
                 (VK_RBUTTON, MouseButton::Right),
                 (VK_MBUTTON, MouseButton::Middle),
             ];
+            // Keys we watch for typing activity, and their down-state, tracked so
+            // we emit one KeyDown per press (like the mouse-button transitions).
+            let keys: Vec<(i32, &'static str)> =
+                (0x08..=0xDF).filter_map(|vk| key_category(vk).map(|c| (vk, c))).collect();
+            let mut key_down = [false; 256];
 
             while !stop_thread.load(Ordering::Relaxed) {
                 let t = start.elapsed().as_secs_f64();
@@ -82,6 +113,19 @@ impl EventCapture {
                         } else {
                             InputEvent::MouseUp { t, pos, button: *button }
                         });
+                    }
+                }
+
+                // Keyboard transitions — one KeyDown per fresh press. We store
+                // only the category (see `key_category`), never the character.
+                for (vk, cat) in &keys {
+                    let pressed = unsafe { (GetAsyncKeyState(*vk) as u16 & 0x8000) != 0 };
+                    let slot = &mut key_down[*vk as usize];
+                    if pressed != *slot {
+                        *slot = pressed;
+                        if pressed {
+                            events.push(InputEvent::KeyDown { t, key: cat.to_string() });
+                        }
                     }
                 }
 

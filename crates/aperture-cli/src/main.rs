@@ -375,9 +375,14 @@ fn analyze(a: ProjectArg) -> Result<()> {
         .iter()
         .filter(|e| matches!(e, aperture_core::InputEvent::Move { .. }))
         .count();
+    let keys = stream
+        .events
+        .iter()
+        .filter(|e| matches!(e, aperture_core::InputEvent::KeyDown { .. }))
+        .count();
 
     println!(
-        "Input: {} events — {clicks} clicks, {moves} moves — {:.1}s @ {}×{}",
+        "Input: {} events — {clicks} clicks, {keys} keys, {moves} moves — {:.1}s @ {}×{}",
         stream.events.len(),
         stream.duration,
         stream.source_width,
@@ -459,7 +464,7 @@ fn analyze(a: ProjectArg) -> Result<()> {
 
     let report = serde_json::json!({
         "source": { "width": stream.source_width, "height": stream.source_height, "duration": stream.duration },
-        "input": { "events": stream.events.len(), "clicks": clicks, "moves": moves },
+        "input": { "events": stream.events.len(), "clicks": clicks, "keys": keys, "moves": moves },
         "attention": attention,
         "clusters": clusters,
         "zooms": project.zooms,

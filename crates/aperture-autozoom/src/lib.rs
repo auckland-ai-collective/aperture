@@ -6,11 +6,15 @@
 //!
 //! ## Algorithm
 //!
-//! 1. **Attention points.** Clicks are strong attention signals; sustained
-//!    cursor dwell is a weaker one. We collect clicks (and dwell fallbacks).
+//! 1. **Attention points.** Clicks are strong attention signals; **typing** is
+//!    just as important — while the user edits, the zoom must stay on that spot
+//!    so the text is readable — and it is anchored to the caret (the most recent
+//!    click). Sustained cursor dwell is a weaker signal used when nothing else is
+//!    happening, so attention follows the mouse once typing stops.
 //! 2. **Clustering.** Consecutive attention points close in *time* and *space*
-//!    are merged into one activity cluster, so a burst of clicks in a dialog
-//!    becomes a single hold rather than a jitter of zooms.
+//!    are merged into one activity cluster, so a burst of clicks in a dialog — or
+//!    a run of keystrokes in a field — becomes a single hold rather than a jitter
+//!    of zooms.
 //! 3. **Framing.** Each cluster becomes a viewport rect: a sub-rectangle of the
 //!    source with the source's aspect ratio, scaled by the configured zoom,
 //!    grown if needed to enclose all of the cluster's points, centered on the
@@ -56,10 +60,15 @@ impl Default for AutoZoomConfig {
     fn default() -> Self {
         Self {
             zoom: 2.0,
-            merge_gap: 1.6,
+            // Tolerate typing/thinking pauses within one hold: a run of keystrokes
+            // (or clicks) up to this far apart stays one cluster, so the zoom does
+            // not pump out between words.
+            merge_gap: 2.0,
             merge_radius_frac: 0.16,
             lead_in: 0.35,
-            hold_after: 1.1,
+            // Keep holding after the last click/keystroke, so the zoom lingers on
+            // the work instead of snapping out the instant activity pauses.
+            hold_after: 1.5,
             transition: 0.45,
             min_gap_between: 0.8,
             cluster_margin_frac: 0.06,
@@ -195,7 +204,18 @@ pub fn analyze_input(
     (att, ci)
 }
 
-/// Build the list of attention points from clicks (+ optional dwell).
+/// Build the list of attention points from clicks, typing, and idle dwell.
+///
+/// * **Clicks** are the primary anchors — where the user placed the caret/focus.
+/// * **Typing** must keep the zoom on the place being edited. A `KeyDown` carries
+///   no position, so each keystroke is anchored to the most recent click (the
+///   caret), falling back to the cursor position. Because those points land at
+///   the click's location and stream in <`merge_gap` apart, a typing burst stays
+///   inside one cluster and the zoom holds there while the user works — the whole
+///   point of this pass.
+/// * **Dwell** (the cursor coming to rest) is a weaker signal used only in quiet
+///   stretches — no click or keystroke nearby — so once typing stops and the
+///   mouse settles somewhere new, attention follows the mouse.
 ///
 /// Points outside the captured frame are dropped: on a multi-monitor setup the
 /// cursor can click on another display, and those coordinates fall outside the
@@ -205,20 +225,69 @@ fn collect_attention(stream: &EventStream, cfg: &AutoZoomConfig) -> Vec<Attentio
     let h = stream.source_height as f64;
     let on_screen = |a: &Attention| a.pos.x >= 0.0 && a.pos.x <= w && a.pos.y >= 0.0 && a.pos.y <= h;
 
-    let mut pts: Vec<Attention> = stream
+    // Clicks — strong anchors, kept sorted for the keystroke lookup below.
+    let clicks: Vec<Attention> = stream
         .clicks()
         .filter_map(|e| e.position().map(|pos| Attention { t: e.time(), pos }))
         .filter(on_screen)
         .collect();
 
-    if cfg.use_dwell && pts.is_empty() {
-        // Only fall back to dwell when there are no clicks at all, to avoid
-        // fighting the click-driven zooms.
-        pts.extend(detect_dwell(stream, cfg).into_iter().filter(on_screen));
+    let mut pts = clicks.clone();
+
+    // Typing — anchor each keystroke to the current focus so the zoom stays put.
+    for t in stream.events.iter().filter_map(|e| match e {
+        InputEvent::KeyDown { t, .. } => Some(*t),
+        _ => None,
+    }) {
+        if let Some(pos) = last_click_pos(t, &clicks).or_else(|| cursor_at(stream, t)) {
+            let a = Attention { t, pos };
+            if on_screen(&a) {
+                pts.push(a);
+            }
+        }
+    }
+    pts.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Dwell — mouse-follow when idle. Kept only where no click/keystroke is
+    // within `merge_gap`, so it never fights an active click/type hold.
+    if cfg.use_dwell {
+        let active: Vec<f64> = pts.iter().map(|a| a.t).collect();
+        let mut extra: Vec<Attention> = detect_dwell(stream, cfg)
+            .into_iter()
+            .filter(on_screen)
+            .filter(|d| active.iter().all(|&t| (t - d.t).abs() > cfg.merge_gap))
+            .collect();
+        if !extra.is_empty() {
+            pts.append(&mut extra);
+            pts.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+        }
     }
 
-    pts.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
     pts
+}
+
+/// Position of the most recent click at or before `t` (clicks are sorted).
+fn last_click_pos(t: f64, clicks: &[Attention]) -> Option<Point> {
+    clicks.iter().rev().find(|c| c.t <= t).map(|c| c.pos)
+}
+
+/// Interpolate the cursor position at `t` from the nearest earlier `Move`.
+fn cursor_at(stream: &EventStream, t: f64) -> Option<Point> {
+    stream
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            InputEvent::Move { t: mt, pos } if *mt <= t => Some(*pos),
+            _ => None,
+        })
+        .or_else(|| {
+            // Before the first move: fall back to the earliest known cursor pos.
+            stream.events.iter().find_map(|e| match e {
+                InputEvent::Move { pos, .. } => Some(*pos),
+                _ => None,
+            })
+        })
 }
 
 /// Detect stretches where the cursor stayed put — a weaker attention signal.
@@ -398,6 +467,13 @@ mod tests {
         }
     }
 
+    fn key(t: f64) -> InputEvent {
+        InputEvent::KeyDown {
+            t,
+            key: "char".into(),
+        }
+    }
+
     fn stream_with(events: Vec<InputEvent>, duration: f64) -> EventStream {
         let mut s = EventStream::new(1920, 1080, duration);
         s.events = events;
@@ -481,6 +557,47 @@ mod tests {
         for w in segs.windows(2) {
             assert!(w[0].range.end <= w[1].range.start + 1e-6);
         }
+    }
+
+    #[test]
+    fn typing_holds_the_zoom_at_the_click_location() {
+        // Click into a field, then type for ~4s without clicking again. The hold
+        // must span the typing, not expire ~1.1s after the single click.
+        let mut events = vec![click(2.0, 500.0, 400.0)];
+        let mut t = 2.5;
+        while t <= 6.0 {
+            events.push(key(t));
+            t += 0.25;
+        }
+        let s = stream_with(events, 10.0);
+        let segs = generate(&s, &AutoZoomConfig::default());
+        assert_eq!(segs.len(), 1, "a click then typing is one continuous hold");
+        let z = &segs[0];
+        assert!(
+            z.range.end > 6.0,
+            "zoom must stay held through typing; ended at {}",
+            z.range.end
+        );
+        assert!(z.target.width < 1920.0, "must stay zoomed in");
+        assert!(z.target.contains(Point::new(500.0, 400.0)));
+    }
+
+    #[test]
+    fn typing_without_a_prior_click_anchors_to_the_cursor() {
+        // No click; the cursor rests at a spot, then the user types there.
+        let mut events = vec![InputEvent::Move {
+            t: 1.0,
+            pos: Point::new(800.0, 600.0),
+        }];
+        let mut t = 2.0;
+        while t <= 4.0 {
+            events.push(key(t));
+            t += 0.25;
+        }
+        let s = stream_with(events, 8.0);
+        let segs = generate(&s, &AutoZoomConfig::default());
+        assert_eq!(segs.len(), 1);
+        assert!(segs[0].target.contains(Point::new(800.0, 600.0)));
     }
 
     #[test]
