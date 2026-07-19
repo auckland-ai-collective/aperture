@@ -23,3 +23,5 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.15"
 # Preview audio playback (WAV) synced to the frame player.
 rodio = { version = "0.19", default-features = false, features = ["wav"] }
+# Local-time ISO date for default export filenames.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

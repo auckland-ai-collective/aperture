@@ -15,6 +15,7 @@ use aperture_capture::{
 };
 use aperture_core::{Aspect, Background, Project, Rect as SRect, RedactionStyle};
 use aperture_project as ops;
+use chrono::TimeZone;
 use eframe::egui::{self, Color32, Pos2, Rect as ERect, Sense, Stroke, Vec2};
 
 fn main() -> eframe::Result<()> {
@@ -951,6 +952,9 @@ impl ApertureApp {
             if ui.button(format!("▶ Open {}", out.file_name().unwrap().to_string_lossy())).clicked() {
                 open_file(&out);
             }
+            if ui.button("📂 Open containing folder").clicked() {
+                reveal_in_folder(&out);
+            }
         }
 
         if dirty {
@@ -1338,13 +1342,41 @@ impl ApertureApp {
         }
     }
 
+    /// Unix-second id for this recording session — the key that ties an export
+    /// back to its `recordings/<slug>-<stamp>` folder and its telemetry. Parsed
+    /// from the project dir name, falling back to the current time.
+    fn session_stamp(&self) -> i64 {
+        self.project_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.rsplit('-').next())
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&s| s > 1_000_000_000)
+            .unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0)
+            })
+    }
+
     fn begin_export(&mut self) {
         if self.project.is_none() {
             return;
         }
         self.apply_style();
         self.save();
-        let default_name = format!("{}.mp4", self.project_name);
+        // Default name: ISO-8601 (local) date + "recording" + the session id.
+        // The id is the recording folder's unix-second stamp, which also matches
+        // telemetry.json's started_wall_ms — so an exported file traces straight
+        // back to its recording and telemetry.
+        let stamp = self.session_stamp();
+        let date = chrono::Local
+            .timestamp_opt(stamp, 0)
+            .single()
+            .unwrap_or_else(chrono::Local::now)
+            .format("%Y-%m-%d");
+        let default_name = format!("{date} recording {stamp}.mp4");
         let Some(out) = rfd::FileDialog::new()
             .set_file_name(default_name)
             .add_filter("MP4 video", &["mp4"])
@@ -1527,4 +1559,27 @@ fn open_file(path: &Path) {
         .spawn();
     #[cfg(not(windows))]
     let _ = std::process::Command::new("open").arg(path).spawn();
+}
+
+/// Open the file's containing folder with the file itself highlighted.
+fn reveal_in_folder(path: &Path) {
+    #[cfg(windows)]
+    {
+        // `explorer /select,"<path>"` opens the folder and selects the file.
+        // raw_arg keeps explorer's exact `/select,"…"` syntax intact even when
+        // the path contains spaces (the default export name does).
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .spawn();
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    if let Some(dir) = path.parent() {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
 }
