@@ -16,11 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
+use serde::Serialize;
 
 /// What audio to capture alongside the screen.
 #[derive(Debug, Clone, Default)]
@@ -133,29 +134,60 @@ impl Drop for LevelMeter {
 
 type Writer = hound::WavWriter<BufWriter<File>>;
 
+/// Telemetry for one captured audio track — enough to check its true length
+/// (from the finalized WAV header) against the video and events.
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioTrackReport {
+    /// `"mic"` or `"system"`.
+    pub kind: String,
+    /// Path to the WAV file.
+    pub path: PathBuf,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Sample frames per channel actually written.
+    pub frames: u32,
+    /// True track length in seconds (`frames / sample_rate`).
+    pub duration: f64,
+    /// Milliseconds from the recording's start monotonic clock to when this
+    /// track's stream began playing — the measured audio start offset.
+    pub start_offset_ms: f64,
+}
+
+impl AudioTrackReport {
+    /// Just the WAV paths, for populating `SourceClip::audio_paths`.
+    pub fn paths(reports: &[AudioTrackReport]) -> Vec<PathBuf> {
+        reports.iter().map(|r| r.path.clone()).collect()
+    }
+}
+
 /// Records the selected mic and/or system audio to WAV files for the duration
-/// of a recording. Call [`stop`](Self::stop) to finalize and get the paths.
+/// of a recording. Call [`stop`](Self::stop) to finalize and get per-track
+/// [reports](AudioTrackReport).
 pub struct AudioRecorder {
     stop: Arc<AtomicBool>,
-    produced: Arc<Mutex<Vec<PathBuf>>>,
+    produced: Arc<Mutex<Vec<AudioTrackReport>>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl AudioRecorder {
     /// Start capturing per `settings` into `dir` (`mic.wav` / `system.wav`).
+    /// `origin` is the recording's monotonic start, so each track's measured
+    /// start offset is comparable with the other streams.
     ///
     /// Audio is best-effort: if a device can't be opened the recording simply
     /// proceeds without that track (screen capture is the source of truth).
-    pub fn start(settings: AudioSettings, dir: impl AsRef<Path>) -> Self {
+    pub fn start(settings: AudioSettings, dir: impl AsRef<Path>, origin: Instant) -> Self {
         let dir = dir.as_ref().to_path_buf();
         let stop = Arc::new(AtomicBool::new(false));
         let produced = Arc::new(Mutex::new(Vec::new()));
         let (s2, p2) = (stop.clone(), produced.clone());
 
         let handle = std::thread::spawn(move || {
-            // Streams and their writers are all owned by this thread.
+            // Streams and their writers are all owned by this thread. We track
+            // each track's (kind, path) so we can read its WAV back at the end.
             let mut streams: Vec<cpal::Stream> = Vec::new();
             let mut writers: Vec<Arc<Mutex<Option<Writer>>>> = Vec::new();
+            let mut tracks: Vec<(&'static str, PathBuf)> = Vec::new();
 
             if let Some(mic) = settings.mic.as_deref() {
                 let path = dir.join("mic.wav");
@@ -163,7 +195,7 @@ impl AudioRecorder {
                     Ok((stream, writer)) => {
                         streams.push(stream);
                         writers.push(writer);
-                        p2.lock().unwrap().push(path);
+                        tracks.push(("mic", path));
                     }
                     Err(e) => tracing::warn!("mic capture unavailable: {e:#}"),
                 }
@@ -174,7 +206,7 @@ impl AudioRecorder {
                     Ok((stream, writer)) => {
                         streams.push(stream);
                         writers.push(writer);
-                        p2.lock().unwrap().push(path);
+                        tracks.push(("system", path));
                     }
                     Err(e) => tracing::warn!("system-audio capture unavailable: {e:#}"),
                 }
@@ -185,16 +217,25 @@ impl AudioRecorder {
                     tracing::warn!("audio stream play failed: {e}");
                 }
             }
+            // Measured offset from the recording origin to first playback.
+            let start_offset_ms = origin.elapsed().as_secs_f64() * 1000.0;
+
             while !s2.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
             }
             // Stop capture first, then flush the WAV headers.
             drop(streams);
-            for w in writers {
+            for w in &writers {
                 if let Some(writer) = w.lock().unwrap().take() {
                     let _ = writer.finalize();
                 }
             }
+            // Read each finalized WAV back for its true frame count/duration.
+            let mut reports = Vec::new();
+            for (kind, path) in tracks {
+                reports.push(track_report(kind, path, start_offset_ms));
+            }
+            *p2.lock().unwrap() = reports;
         });
 
         Self {
@@ -204,13 +245,43 @@ impl AudioRecorder {
         }
     }
 
-    /// Stop recording, finalize the WAV files, and return the paths written.
-    pub fn stop(mut self) -> Vec<PathBuf> {
+    /// Stop recording, finalize the WAV files, and return per-track reports.
+    pub fn stop(mut self) -> Vec<AudioTrackReport> {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
         std::mem::take(&mut *self.produced.lock().unwrap())
+    }
+}
+
+/// Read a finalized WAV back for its spec and length; degrade gracefully to a
+/// zero-length report if it can't be reopened.
+fn track_report(kind: &str, path: PathBuf, start_offset_ms: f64) -> AudioTrackReport {
+    let (sample_rate, channels, frames) = match hound::WavReader::open(&path) {
+        Ok(r) => {
+            let spec = r.spec();
+            // hound's `duration()` is sample frames per channel.
+            (spec.sample_rate, spec.channels, r.duration())
+        }
+        Err(e) => {
+            tracing::warn!("could not reopen {} for telemetry: {e}", path.display());
+            (0, 0, 0)
+        }
+    };
+    let duration = if sample_rate > 0 {
+        frames as f64 / sample_rate as f64
+    } else {
+        0.0
+    };
+    AudioTrackReport {
+        kind: kind.to_string(),
+        path,
+        sample_rate,
+        channels,
+        frames,
+        duration,
+        start_offset_ms,
     }
 }
 

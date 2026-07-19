@@ -10,6 +10,7 @@ description = "Aperture screen + input-event capture. Windows-first (ffmpeg gdig
 [dependencies]
 aperture-core.workspace = true
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 # Audio capture: cpal drives the mic + WASAPI loopback streams; hound writes WAV.

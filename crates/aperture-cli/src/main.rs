@@ -418,6 +418,45 @@ fn analyze(a: ProjectArg) -> Result<()> {
         );
     }
 
+    // Cross-stream sync telemetry (if telemetry.json was recorded).
+    let telemetry = std::fs::read_to_string(base.join("telemetry.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    if let Some(tel) = &telemetry {
+        println!("\nStream sync (telemetry.json):");
+        let vid = tel["video"]["duration"].as_f64().unwrap_or(0.0);
+        println!(
+            "  video   {:.3}s @ {:.2}fps   events last_t {:.3}s (drift {:+.3}s)",
+            vid,
+            tel["video"]["fps"].as_f64().unwrap_or(0.0),
+            tel["events"]["last_t"].as_f64().unwrap_or(0.0),
+            tel["drift"]["events_vs_video_secs"].as_f64().unwrap_or(0.0),
+        );
+        if let Some(tracks) = tel["audio"].as_array() {
+            if tracks.is_empty() {
+                println!("  audio   (none captured)");
+            }
+            for t in tracks {
+                println!(
+                    "  audio   {:>6} {:.3}s @ {}Hz×{}ch  start +{:.0}ms  (drift {:+.3}s)",
+                    t["kind"].as_str().unwrap_or("?"),
+                    t["duration"].as_f64().unwrap_or(0.0),
+                    t["sample_rate"].as_u64().unwrap_or(0),
+                    t["channels"].as_u64().unwrap_or(0),
+                    t["start_offset_ms"].as_f64().unwrap_or(0.0),
+                    t["duration"].as_f64().unwrap_or(0.0) - vid,
+                );
+            }
+        }
+        println!(
+            "  starts  events +{:.0}ms  screen +{:.0}ms",
+            tel["starts"]["events_ms"].as_f64().unwrap_or(0.0),
+            tel["starts"]["screen_ms"].as_f64().unwrap_or(0.0),
+        );
+    } else {
+        println!("\nStream sync: no telemetry.json (recorded with an older build).");
+    }
+
     let report = serde_json::json!({
         "source": { "width": stream.source_width, "height": stream.source_height, "duration": stream.duration },
         "input": { "events": stream.events.len(), "clicks": clicks, "moves": moves },
@@ -425,6 +464,7 @@ fn analyze(a: ProjectArg) -> Result<()> {
         "clusters": clusters,
         "zooms": project.zooms,
         "camera_path": cam,
+        "telemetry": telemetry,
     });
     let out = base.join("analysis.json");
     std::fs::write(&out, serde_json::to_string_pretty(&report)?)?;
