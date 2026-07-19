@@ -118,10 +118,20 @@ pub fn build_graph(project: &Project, fps: f64) -> Graph {
         w + (w & 1)
     };
 
+    // Normalize the capture to a constant `fps` *before* zoompan. gdigrab often
+    // delivers far fewer real frames than requested (e.g. ~16 of 60 on 4K) but
+    // timestamps them across the true duration. zoompan with `d=1` emits one
+    // output frame per *input* frame, and the camera path reads time as
+    // `on/fps` (output frame index) — so without this the output collapses to
+    // `input_frame_count / fps` seconds, playing the video fast-forward and
+    // desyncing the wall-clock audio. The `fps` filter honours input timestamps
+    // and duplicates frames to fill the real timeline, so `on` (hence `on/fps`)
+    // spans the true duration.
+    //
     // Virtual camera: `zoompan` re-evaluates z/x/y every output frame (unlike
     // `crop`, whose w/h are fixed at init), producing the animated zoom.
     let cam = format!(
-        "[{red_out}]zoompan=z={}:x={}:y={}:d=1:s={cam_w}x{cam_h}:fps={fps},setsar=1[cam];",
+        "[{red_out}]fps={fps},zoompan=z={}:x={}:y={}:d=1:s={cam_w}x{cam_h}:fps={fps},setsar=1[cam];",
         esc(&zoom.z),
         esc(&zoom.x),
         esc(&zoom.y),
