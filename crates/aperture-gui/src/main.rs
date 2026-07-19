@@ -604,6 +604,16 @@ impl ApertureApp {
                 let m = &self.monitors[i];
                 let (mw, mh) = (m.bounds.width as f32, m.bounds.height as f32);
                 let name = m.name.clone();
+                // Two monitors can show near-identical content (e.g. the same
+                // idle screensaver), so always show what actually distinguishes
+                // them: resolution and virtual-desktop position.
+                let spec = format!(
+                    "{}×{} · @{},{}",
+                    m.bounds.width as i64,
+                    m.bounds.height as i64,
+                    m.bounds.x as i64,
+                    m.bounds.y as i64,
+                );
                 ui.allocate_ui(Vec2::new(200.0, 160.0), |ui| {
                     ui.vertical_centered(|ui| {
                         let w = 180.0;
@@ -630,6 +640,7 @@ impl ApertureApp {
                         if ui.selectable_label(selected, name).clicked() {
                             pick = Some(i);
                         }
+                        ui.label(egui::RichText::new(spec).weak().small());
                     });
                 });
             }
