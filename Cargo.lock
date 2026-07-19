@@ -264,6 +264,7 @@ dependencies = [
  "aperture-core",
  "cpal",
  "hound",
+ "serde",
  "serde_json",
  "tracing",
  "windows 0.58.0",

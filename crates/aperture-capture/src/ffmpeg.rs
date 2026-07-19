@@ -8,6 +8,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use aperture_core::{Rect, Size, SourceClip};
@@ -28,6 +29,8 @@ pub struct ScreenCapture {
     child: Child,
     output: PathBuf,
     fps: f64,
+    /// Monotonic start, used to recover the true real-time span on stop.
+    started: Instant,
 }
 
 impl ScreenCapture {
@@ -52,11 +55,20 @@ impl ScreenCapture {
             .spawn()
             .context("failed to launch ffmpeg — is it on PATH?")?;
 
-        Ok(Self { child, output, fps })
+        Ok(Self {
+            child,
+            output,
+            fps,
+            started: Instant::now(),
+        })
     }
 
     /// Stop the recording gracefully and return the probed source clip.
     pub fn stop(mut self) -> Result<SourceClip> {
+        // Real-time span of the capture: measured now, before we send `q`, so it
+        // excludes container-finalize time and reflects the last grabbed frame.
+        let real_span = self.started.elapsed().as_secs_f64();
+
         // Ask ffmpeg to quit so it finalizes the container (moov atom).
         if let Some(stdin) = self.child.stdin.as_mut() {
             let _ = stdin.write_all(b"q\n");
@@ -70,7 +82,57 @@ impl ScreenCapture {
                 bail!("ffmpeg exited without producing {}", self.output.display());
             }
         }
-        probe_source(&self.output, self.fps)
+
+        let mut clip = probe_source(&self.output, self.fps)?;
+        retime_to_wallclock(&self.output, &mut clip, real_span);
+        Ok(clip)
+    }
+}
+
+/// gdigrab requests a constant `-framerate` it often can't sustain on large
+/// capture areas: it grabs fewer frames but timestamps them as if the rate were
+/// met, so the clip is *shorter than real time* and plays fast-forward (and
+/// audio, which is wall-clock, drifts out of sync).
+///
+/// We measured the true real-time span, so rescale the container timestamps to
+/// match it — losslessly (`-itsscale` + stream copy, no re-encode). Only applied
+/// when the clip deviates from real time by more than a small threshold.
+fn retime_to_wallclock(output: &Path, clip: &mut SourceClip, real_span: f64) {
+    if real_span < 0.5 || clip.duration < 0.5 {
+        return; // too short to correct meaningfully
+    }
+    let factor = real_span / clip.duration;
+    if (factor - 1.0).abs() <= 0.02 {
+        return; // within 2% of real time — leave it alone
+    }
+
+    let tmp = output.with_extension("retime.mp4");
+    let ok = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error"])
+        .args(["-itsscale", &format!("{factor:.6}")])
+        .arg("-i")
+        .arg(output)
+        .args(["-c", "copy"])
+        .arg(&tmp)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if ok && tmp.exists() && std::fs::rename(&tmp, output).is_ok() {
+        // The video now spans real time; its effective fps drops accordingly.
+        tracing::info!(
+            captured = clip.duration,
+            real = real_span,
+            factor,
+            "retimed capture to wall-clock (gdigrab under-ran the requested fps)"
+        );
+        clip.duration = real_span;
+        clip.fps /= factor;
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(
+            "could not retime capture (factor {factor:.3}); leaving as-is — video may be sped up"
+        );
     }
 }
 
