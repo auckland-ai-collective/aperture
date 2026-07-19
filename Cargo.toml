@@ -16,9 +16,9 @@ members = [
 version = "0.1.8"
 edition = "2021"
 rust-version = "1.85"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/sygnal/aperture"
-authors = ["Aperture contributors"]
+license = "MIT"
+repository = "https://github.com/auckland-ai-collective/aperture"
+authors = ["Michael Wells", "Naveen Kolambage"]
 
 [workspace.dependencies]
 # Shared, lean dependency set. Native GPU/whisper backends are added per-crate later.
