@@ -247,6 +247,7 @@ mod tests {
         SourceClip {
             video_path: "raw.mp4".into(),
             events_path: None,
+            audio_paths: Vec::new(),
             size: Size::new(1920, 1080),
             fps: 60.0,
             duration: 10.0,

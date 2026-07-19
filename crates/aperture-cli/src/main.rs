@@ -67,6 +67,13 @@ struct RecordArgs {
     /// Skip auto-zoom generation after recording.
     #[arg(long)]
     no_autozoom: bool,
+    /// Record the microphone. Optionally name the input device; omit the value
+    /// to use the system default input.
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    mic: Option<String>,
+    /// Also capture system/desktop audio (WASAPI loopback).
+    #[arg(long)]
+    system_audio: bool,
 }
 
 #[derive(Args)]
@@ -204,8 +211,19 @@ fn record(a: RecordArgs) -> Result<()> {
         _ => CaptureTarget::FullScreen,
     };
 
+    let audio = aperture_capture::AudioSettings {
+        mic: a.mic.clone(),
+        system_audio: a.system_audio,
+    };
     println!("● Recording… (target: {})", describe_target(&target));
-    let session = RecordingSession::start(target, &video, &events, a.fps)?;
+    if !audio.is_silent() {
+        println!(
+            "  audio: mic={} · system={}",
+            a.mic.as_deref().map(|m| if m.is_empty() { "default" } else { m }).unwrap_or("off"),
+            if a.system_audio { "on" } else { "off" }
+        );
+    }
+    let session = RecordingSession::start(target, &video, &events, a.fps, audio)?;
 
     match a.duration {
         Some(secs) => {
@@ -224,6 +242,11 @@ fn record(a: RecordArgs) -> Result<()> {
     // Store paths relative to the project directory for portability.
     source.video_path = PathBuf::from("raw.mp4");
     source.events_path = Some(PathBuf::from("events.json"));
+    source.audio_paths = source
+        .audio_paths
+        .iter()
+        .filter_map(|p| p.file_name().map(PathBuf::from))
+        .collect();
 
     let mut project = Project::new(project_name(&a.out), source);
 

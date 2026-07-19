@@ -24,6 +24,9 @@ pub struct SourceClip {
     /// Path to the recorded input-event stream (JSON), if captured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub events_path: Option<PathBuf>,
+    /// Captured audio tracks (mic and/or system), if any. Mixed at render time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_paths: Vec<PathBuf>,
     /// Native capture resolution.
     pub size: Size,
     /// Capture frame rate.
@@ -334,6 +337,7 @@ mod tests {
         SourceClip {
             video_path: "raw.mp4".into(),
             events_path: Some("events.json".into()),
+            audio_paths: Vec::new(),
             size: Size::new(1920, 1080),
             fps: 60.0,
             duration: 12.0,

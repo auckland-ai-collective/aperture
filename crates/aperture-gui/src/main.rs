@@ -10,7 +10,9 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aperture_autozoom::AutoZoomConfig;
-use aperture_capture::{CaptureTarget, MonitorInfo, RecordingSession, WindowInfo};
+use aperture_capture::{
+    AudioSettings, CaptureTarget, LevelMeter, MonitorInfo, RecordingSession, WindowInfo,
+};
 use aperture_core::{Aspect, Background, Project, Rect as SRect, RedactionStyle};
 use aperture_project as ops;
 use eframe::egui::{self, Color32, Pos2, Rect as ERect, Sense, Stroke, Vec2};
@@ -51,12 +53,14 @@ enum SourceMode {
     Desktop,
 }
 
-/// A rendered low-res preview: a folder of numbered PNG frames.
+/// A rendered low-res preview: a folder of numbered PNG frames, plus an
+/// optional mixed audio track played back in sync.
 #[derive(Clone)]
 struct PreviewClip {
     dir: PathBuf,
     frame_count: usize,
     fps: f64,
+    audio: Option<PathBuf>,
 }
 
 struct ApertureApp {
@@ -81,6 +85,13 @@ struct ApertureApp {
     requested_window_thumbs: std::collections::HashSet<usize>,
     thumbs_dir: PathBuf,
     sources_loaded: bool,
+
+    // Audio (pre-recording)
+    audio_inputs: Vec<String>,
+    selected_mic: Option<usize>,
+    capture_system_audio: bool,
+    meter: Option<LevelMeter>,
+    meter_level: f32,
 
     // Editor
     project: Option<Project>,
@@ -112,6 +123,11 @@ struct ApertureApp {
     play_pos: f64,
     last_tick: Option<Instant>,
     cur_frame: Option<(usize, egui::TextureHandle)>,
+
+    // Preview audio playback (rodio). Kept alive on the UI thread.
+    audio_out: Option<(rodio::OutputStream, rodio::OutputStreamHandle)>,
+    audio_sink: Option<rodio::Sink>,
+    preview_audio: Option<PathBuf>,
 }
 
 impl Default for ApertureApp {
@@ -134,6 +150,11 @@ impl Default for ApertureApp {
             requested_window_thumbs: std::collections::HashSet::new(),
             thumbs_dir: PathBuf::from("recordings/.thumbs"),
             sources_loaded: false,
+            audio_inputs: Vec::new(),
+            selected_mic: None,
+            capture_system_audio: false,
+            meter: None,
+            meter_level: 0.0,
             project: None,
             project_dir: PathBuf::new(),
             poster: None,
@@ -157,6 +178,9 @@ impl Default for ApertureApp {
             play_pos: 0.0,
             last_tick: None,
             cur_frame: None,
+            audio_out: None,
+            audio_sink: None,
+            preview_audio: None,
         }
     }
 }
@@ -165,7 +189,12 @@ impl eframe::App for ApertureApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_export();
         self.poll_preview();
-        if self.exporting || self.building_preview || self.playing || self.session.is_some() {
+        if self.exporting
+            || self.building_preview
+            || self.playing
+            || self.session.is_some()
+            || self.meter.is_some()
+        {
             ctx.request_repaint();
         }
 
@@ -245,6 +274,9 @@ impl ApertureApp {
             ui.add_space(12.0);
             self.source_picker_ui(ui, ctx);
 
+            ui.add_space(12.0);
+            self.audio_picker_ui(ui);
+
             ui.add_space(20.0);
             let ready = self.source_ready();
             if ui
@@ -265,12 +297,6 @@ impl ApertureApp {
                     self.open_project(&dir);
                 }
             }
-            ui.label(
-                egui::RichText::new(
-                    "Audio isn't captured yet (a known gap); exports are silent for now.",
-                )
-                .weak(),
-            );
         });
     }
 
@@ -280,9 +306,17 @@ impl ApertureApp {
             self.status = format!("Could not create project folder: {e}");
             return;
         }
+        // Release the mic from the test meter before the recorder claims it.
+        self.stop_meter();
         let target = self.capture_target();
-        match RecordingSession::start(target, dir.join("raw.mp4"), dir.join("events.json"), self.fps)
-        {
+        let audio = self.audio_settings();
+        match RecordingSession::start(
+            target,
+            dir.join("raw.mp4"),
+            dir.join("events.json"),
+            self.fps,
+            audio,
+        ) {
             Ok(session) => {
                 self.project_dir = dir;
                 self.session = Some(session);
@@ -305,6 +339,7 @@ impl ApertureApp {
     fn refresh_sources(&mut self) {
         self.monitors = aperture_capture::list_monitors();
         self.windows_list = aperture_capture::list_windows();
+        self.refresh_audio_devices();
         self.monitor_thumbs = vec![None; self.monitors.len()];
         self.window_thumbs.clear();
         self.requested_window_thumbs.clear();
@@ -328,6 +363,151 @@ impl ApertureApp {
             }
         });
         self.sources_loaded = true;
+    }
+
+    /// Enumerate microphones and preselect the system default input.
+    fn refresh_audio_devices(&mut self) {
+        // Stop any live meter — the device it holds may be about to disappear.
+        self.stop_meter();
+        self.audio_inputs = aperture_capture::list_input_devices();
+        let default = aperture_capture::default_input_device();
+        self.selected_mic = default
+            .as_deref()
+            .and_then(|d| self.audio_inputs.iter().position(|n| n == d))
+            .or(if self.audio_inputs.is_empty() { None } else { Some(0) });
+    }
+
+    fn selected_mic_name(&self) -> Option<String> {
+        self.selected_mic
+            .and_then(|i| self.audio_inputs.get(i))
+            .cloned()
+    }
+
+    /// The audio the next recording will capture, from the current UI state.
+    fn audio_settings(&self) -> AudioSettings {
+        AudioSettings {
+            mic: self.selected_mic_name(),
+            system_audio: self.capture_system_audio,
+        }
+    }
+
+    fn start_meter(&mut self) {
+        self.meter = Some(LevelMeter::start(self.selected_mic_name()));
+        self.meter_level = 0.0;
+    }
+
+    fn stop_meter(&mut self) {
+        self.meter = None;
+        self.meter_level = 0.0;
+    }
+
+    /// Mic picker + system-audio toggle + a live "test the signal" level meter.
+    fn audio_picker_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Audio:");
+            ui.label(egui::RichText::new("capture mic and/or system sound").weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("↻").on_hover_text("Re-scan audio devices").clicked() {
+                    self.refresh_audio_devices();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::Grid::new("audio").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label("Microphone");
+                if self.audio_inputs.is_empty() {
+                    ui.label(egui::RichText::new("No input devices found. Click ↻.").weak());
+                } else {
+                    let mut changed = false;
+                    let selected_text = match self.selected_mic {
+                        Some(i) => truncate(&self.audio_inputs[i], 42),
+                        None => "None (no mic)".to_string(),
+                    };
+                    egui::ComboBox::from_id_salt("mic-combo")
+                        .selected_text(selected_text)
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            changed |= ui
+                                .selectable_value(&mut self.selected_mic, None, "None (no mic)")
+                                .changed();
+                            for i in 0..self.audio_inputs.len() {
+                                let name = truncate(&self.audio_inputs[i], 46);
+                                changed |= ui
+                                    .selectable_value(&mut self.selected_mic, Some(i), name)
+                                    .changed();
+                            }
+                        });
+                    // Retarget a running meter when the device changes.
+                    if changed && self.meter.is_some() {
+                        self.start_meter();
+                    }
+                }
+                ui.end_row();
+
+                ui.label("Test input");
+                ui.horizontal(|ui| {
+                    let testing = self.meter.is_some();
+                    let label = if testing { "■ Stop test" } else { "▶ Test mic" };
+                    let can_test = self.selected_mic.is_some();
+                    if ui.add_enabled(can_test, egui::Button::new(label)).clicked() {
+                        if testing {
+                            self.stop_meter();
+                        } else {
+                            self.start_meter();
+                        }
+                    }
+                    self.level_meter_ui(ui);
+                });
+                ui.end_row();
+
+                ui.label("System audio");
+                ui.checkbox(&mut self.capture_system_audio, "Capture desktop sound (loopback)");
+                ui.end_row();
+            });
+            if self.capture_system_audio && !aperture_capture::system_audio_available() {
+                ui.label(
+                    egui::RichText::new(
+                        "No output device found for loopback — system audio may be silent.",
+                    )
+                    .color(Color32::from_rgb(220, 160, 60)),
+                );
+            }
+        });
+    }
+
+    /// Draw the live input-level bar; reads and decays the meter each frame.
+    fn level_meter_ui(&mut self, ui: &mut egui::Ui) {
+        // Peak-hold with decay: jump to the latest peak, fall back slowly.
+        if let Some(m) = &self.meter {
+            let peak = m.level();
+            self.meter_level = (self.meter_level * 0.85).max(peak);
+        }
+        let level = self.meter_level.clamp(0.0, 1.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(180.0, 16.0), Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, Color32::from_gray(30));
+        if self.meter.is_some() {
+            let mut fill = rect;
+            fill.set_width(rect.width() * level);
+            // Green → yellow → red as the signal approaches clipping.
+            let col = if level > 0.85 {
+                Color32::from_rgb(230, 70, 70)
+            } else if level > 0.6 {
+                Color32::from_rgb(230, 200, 60)
+            } else {
+                Color32::from_rgb(70, 200, 110)
+            };
+            painter.rect_filled(fill, 3.0, col);
+        } else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "idle",
+                egui::FontId::proportional(11.0),
+                Color32::GRAY,
+            );
+        }
     }
 
     fn source_ready(&self) -> bool {
@@ -548,6 +728,12 @@ impl ApertureApp {
         };
         source.video_path = PathBuf::from("raw.mp4");
         source.events_path = Some(PathBuf::from("events.json"));
+        // Store audio tracks by bare filename, beside the video.
+        source.audio_paths = source
+            .audio_paths
+            .iter()
+            .filter_map(|p| p.file_name().map(PathBuf::from))
+            .collect();
 
         let mut project = Project::new(self.project_name.clone(), source);
         let cfg = AutoZoomConfig {
@@ -579,6 +765,7 @@ impl ApertureApp {
     }
 
     fn enter_editor(&mut self, project: Project, _ctx: &egui::Context) {
+        self.stop_meter();
         self.source_size = (project.source.size.width as f64, project.source.size.height as f64);
         self.out_height = project.output.height;
         self.load_style_ui(&project);
@@ -915,6 +1102,7 @@ impl ApertureApp {
             if self.play_pos >= dur {
                 self.play_pos = dur;
                 self.playing = false;
+                self.stop_preview_audio();
             }
         } else {
             self.last_tick = None;
@@ -949,6 +1137,11 @@ impl ApertureApp {
                 }
                 self.playing = !self.playing;
                 self.last_tick = None;
+                if self.playing {
+                    self.start_preview_audio();
+                } else {
+                    self.stop_preview_audio();
+                }
             }
             let mut pos = self.play_pos;
             if ui
@@ -957,8 +1150,12 @@ impl ApertureApp {
             {
                 self.play_pos = pos;
                 self.playing = false;
+                self.stop_preview_audio();
             }
             ui.label(format!("{:.1} / {:.1}s", self.play_pos, dur));
+            if self.preview_audio.is_some() {
+                ui.label(egui::RichText::new("🔊").small());
+            }
         });
     }
 
@@ -983,10 +1180,16 @@ impl ApertureApp {
         let dir_for_thread = dir.clone();
         std::thread::spawn(move || {
             let res = aperture_render::export_frames(&proxy, &pattern, fps)
-                .map(|_| PreviewClip {
-                    frame_count: count_pngs(&dir_for_thread),
-                    dir: dir_for_thread,
-                    fps,
+                .map(|_| {
+                    // Mix captured audio into a single WAV the player can play.
+                    let audio =
+                        mix_audio_to_wav(&proxy.source.audio_paths, &dir_for_thread.join("audio.wav"));
+                    PreviewClip {
+                        frame_count: count_pngs(&dir_for_thread),
+                        dir: dir_for_thread,
+                        fps,
+                        audio,
+                    }
                 })
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
@@ -998,6 +1201,8 @@ impl ApertureApp {
         self.cur_frame = None;
         self.play_pos = 0.0;
         self.playing = false;
+        self.stop_preview_audio();
+        self.preview_audio = None;
         self.status = "Building preview…".into();
     }
 
@@ -1008,13 +1213,65 @@ impl ApertureApp {
                 self.preview_rx = None;
                 match res {
                     Ok(clip) => {
-                        self.status = format!("Preview ready ({} frames).", clip.frame_count);
+                        let sound = if clip.audio.is_some() { " + audio" } else { "" };
+                        self.status =
+                            format!("Preview ready ({} frames{sound}).", clip.frame_count);
+                        self.preview_audio = clip.audio.clone();
                         self.preview = Some(clip);
                     }
                     Err(e) => self.status = format!("Preview failed: {e}"),
                 }
             }
         }
+    }
+
+    // ---- preview audio ---------------------------------------------------
+
+    /// Lazily open the default audio output, returning a playback handle.
+    fn audio_out_handle(&mut self) -> Option<rodio::OutputStreamHandle> {
+        if self.audio_out.is_none() {
+            match rodio::OutputStream::try_default() {
+                Ok(pair) => self.audio_out = Some(pair),
+                Err(e) => {
+                    self.status = format!("Audio output unavailable: {e}");
+                    return None;
+                }
+            }
+        }
+        self.audio_out.as_ref().map(|(_, h)| h.clone())
+    }
+
+    /// Start (or restart) preview audio from the current `play_pos`.
+    fn start_preview_audio(&mut self) {
+        use rodio::Source;
+        self.stop_preview_audio();
+        let Some(path) = self.preview_audio.clone() else {
+            return;
+        };
+        let pos = self.play_pos.max(0.0);
+        let Some(handle) = self.audio_out_handle() else {
+            return;
+        };
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let decoder = match rodio::Decoder::new_wav(std::io::BufReader::new(file)) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let sink = match rodio::Sink::try_new(&handle) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        sink.append(decoder.skip_duration(std::time::Duration::from_secs_f64(pos)));
+        sink.play();
+        self.audio_sink = Some(sink);
+    }
+
+    /// Stop preview audio (dropping the sink halts playback).
+    fn stop_preview_audio(&mut self) {
+        self.audio_sink = None;
     }
 
     // ---- helpers ---------------------------------------------------------
@@ -1197,6 +1454,40 @@ fn clear_pngs(dir: &Path) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
+    }
+}
+
+/// Mix captured audio tracks into a single 16-bit PCM WAV (48 kHz) that rodio
+/// can play. Returns the output path if audio was produced. `inputs` must be
+/// resolved (absolute or cwd-relative) paths.
+fn mix_audio_to_wav(inputs: &[PathBuf], out: &Path) -> Option<PathBuf> {
+    if inputs.is_empty() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error"]);
+    for path in inputs {
+        cmd.arg("-i").arg(path);
+    }
+    if inputs.len() == 1 {
+        cmd.args(["-map", "0:a", "-ar", "48000", "-c:a", "pcm_s16le"]);
+    } else {
+        let mut fc = String::new();
+        for k in 0..inputs.len() {
+            fc += &format!("[{k}:a]aresample=48000[a{k}];");
+        }
+        for k in 0..inputs.len() {
+            fc += &format!("[a{k}]");
+        }
+        fc += &format!("amix=inputs={}:normalize=0[aout]", inputs.len());
+        cmd.args(["-filter_complex", &fc, "-map", "[aout]", "-c:a", "pcm_s16le"]);
+    }
+    cmd.arg(out);
+    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+    if ok && out.exists() {
+        Some(out.to_path_buf())
+    } else {
+        None
     }
 }
 

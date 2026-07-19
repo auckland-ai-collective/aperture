@@ -21,3 +21,5 @@ anyhow.workspace = true
 eframe = "0.29"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.15"
+# Preview audio playback (WAV) synced to the frame player.
+rodio = { version = "0.19", default-features = false, features = ["wav"] }

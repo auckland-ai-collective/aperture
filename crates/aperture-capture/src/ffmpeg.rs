@@ -172,6 +172,7 @@ pub fn probe_source(path: impl AsRef<Path>, fallback_fps: f64) -> Result<SourceC
     Ok(SourceClip {
         video_path: path.to_path_buf(),
         events_path: None,
+        audio_paths: Vec::new(),
         size: Size::new(width, height),
         fps,
         duration,

@@ -159,6 +159,12 @@ pub fn with_resolved_paths(project: &Project, base: &Path) -> Project {
     if let Some(ev) = &p.source.events_path {
         p.source.events_path = Some(resolve(base, ev));
     }
+    p.source.audio_paths = p
+        .source
+        .audio_paths
+        .iter()
+        .map(|a| resolve(base, a))
+        .collect();
     p
 }
 

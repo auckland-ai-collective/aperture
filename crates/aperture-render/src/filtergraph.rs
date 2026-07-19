@@ -241,6 +241,30 @@ pub fn build_command(project: &Project, output: &str) -> RenderCommand {
         Codec::Hevc => ("libx265", &["-crf", "24", "-preset", "medium"]),
     };
 
+    // Captured audio tracks become extra inputs after the source and any
+    // background inputs. Their input indices start right after those, so the
+    // background labels (`[1:v]`, `[2:v]`) the graph already uses stay valid.
+    let audio = &project.source.audio_paths;
+    let audio_base = 1 + graph.extra_inputs.len();
+    let mut filter_complex = graph.filter_complex;
+    let audio_map: Option<String> = match audio.len() {
+        0 => None,
+        1 => Some(format!("{audio_base}:a")),
+        n => {
+            // Resample every track to a common rate, then mix them down.
+            let mut mix = String::from(";");
+            for k in 0..n {
+                mix += &format!("[{}:a]aresample=48000[aud{k}];", audio_base + k);
+            }
+            for k in 0..n {
+                mix += &format!("[aud{k}]");
+            }
+            mix += &format!("amix=inputs={n}:normalize=0[aout]");
+            filter_complex.push_str(&mix);
+            Some("[aout]".into())
+        }
+    };
+
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-loglevel".into(),
@@ -251,24 +275,32 @@ pub fn build_command(project: &Project, output: &str) -> RenderCommand {
     for group in graph.extra_inputs {
         args.extend(group);
     }
+    for path in audio {
+        args.push("-i".into());
+        args.push(path.display().to_string());
+    }
     args.extend([
         "-filter_complex".into(),
-        graph.filter_complex,
+        filter_complex,
         "-map".into(),
         "[v]".into(),
-        "-map".into(),
-        "0:a?".into(),
+    ]);
+    if let Some(m) = &audio_map {
+        args.push("-map".into());
+        args.push(m.clone());
+    }
+    args.extend([
         "-r".into(),
         format!("{fps}"),
         "-c:v".into(),
         vcodec.into(),
     ]);
     args.extend(extra.iter().map(|s| s.to_string()));
+    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+    if audio_map.is_some() {
+        args.extend(["-c:a".into(), "aac".into()]);
+    }
     args.extend([
-        "-pix_fmt".into(),
-        "yuv420p".into(),
-        "-c:a".into(),
-        "aac".into(),
         "-movflags".into(),
         "+faststart".into(),
         output.to_string(),
@@ -308,12 +340,13 @@ pub fn build_frames_command(project: &Project, out_pattern: &str, fps: f64) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aperture_core::{Rect, SourceClip, Size, TimeRange};
+    use aperture_core::{Background, Rect, SourceClip, Size, TimeRange};
 
     fn base() -> Project {
         let src = SourceClip {
             video_path: "raw.mp4".into(),
             events_path: None,
+            audio_paths: Vec::new(),
             size: Size::new(1920, 1080),
             fps: 60.0,
             duration: 10.0,
@@ -351,13 +384,43 @@ mod tests {
     }
 
     #[test]
-    fn command_maps_video_and_optional_audio() {
+    fn command_is_silent_without_captured_audio() {
         let p = base();
         let cmd = build_command(&p, "out.mp4");
-        assert!(cmd.args.iter().any(|a| a == "0:a?"));
         assert!(cmd.args.iter().any(|a| a == "[v]"));
         assert!(cmd.args.iter().any(|a| a == "libx264"));
+        // gdigrab has no audio; with no captured tracks there's no audio map.
+        assert!(!cmd.args.iter().any(|a| a == "-c:a"));
+        assert!(!cmd.args.iter().any(|a| a == "0:a?"));
         assert_eq!(cmd.args.last().unwrap(), "out.mp4");
+    }
+
+    #[test]
+    fn single_audio_track_is_mapped() {
+        let mut p = base();
+        p.style.background = Background::None; // no bg inputs → audio input index 1
+        p.source.audio_paths = vec!["mic.wav".into()];
+        let cmd = build_command(&p, "out.mp4");
+        assert!(cmd.args.iter().any(|a| a == "mic.wav"));
+        assert!(cmd.args.iter().any(|a| a == "1:a"));
+        assert!(cmd.args.iter().any(|a| a == "aac"));
+    }
+
+    #[test]
+    fn multiple_audio_tracks_are_mixed() {
+        let mut p = base();
+        p.style.background = Background::None;
+        p.source.audio_paths = vec!["mic.wav".into(), "system.wav".into()];
+        let cmd = build_command(&p, "out.mp4");
+        let inputs = cmd
+            .args
+            .iter()
+            .filter(|a| a.as_str() == "mic.wav" || a.as_str() == "system.wav")
+            .count();
+        assert_eq!(inputs, 2);
+        assert!(cmd.args.iter().any(|a| a.contains("amix=inputs=2")));
+        assert!(cmd.args.iter().any(|a| a == "[aout]"));
+        assert!(cmd.args.iter().any(|a| a == "aac"));
     }
 
     #[test]

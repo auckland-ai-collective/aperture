@@ -26,7 +26,9 @@ pub fn list() -> Value {
                     "region": {"type": "string", "description": "Optional 'x,y,w,h' region; default full screen."},
                     "window": {"type": "string", "description": "Optional exact window title to capture."},
                     "fps": {"type": "number", "default": 60},
-                    "autozoom": {"type": "boolean", "default": true}
+                    "autozoom": {"type": "boolean", "default": true},
+                    "mic": {"description": "Record the microphone: a device name, or true for the system default.", "type": ["string", "boolean"]},
+                    "system_audio": {"type": "boolean", "description": "Also capture system/desktop audio (loopback).", "default": false}
                 },
                 "required": ["duration_secs"]
             })),
@@ -167,11 +169,28 @@ fn record(args: &Value) -> Result<String> {
         _ => CaptureTarget::FullScreen,
     };
 
-    let session = RecordingSession::start(target, &video, &events, fps)?;
+    // Audio: `mic` names an input device ("" or true = default); `system_audio`
+    // toggles desktop-sound (loopback) capture. All optional; default silent.
+    let mic = match args.get("mic") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Bool(true)) => Some(String::new()),
+        _ => None,
+    };
+    let audio = aperture_capture::AudioSettings {
+        mic,
+        system_audio: args.get("system_audio").and_then(Value::as_bool).unwrap_or(false),
+    };
+
+    let session = RecordingSession::start(target, &video, &events, fps, audio)?;
     std::thread::sleep(Duration::from_secs_f64(duration));
     let (mut source, _stream) = session.stop()?;
     source.video_path = PathBuf::from("raw.mp4");
     source.events_path = Some(PathBuf::from("events.json"));
+    source.audio_paths = source
+        .audio_paths
+        .iter()
+        .filter_map(|p| p.file_name().map(PathBuf::from))
+        .collect();
 
     let name = out
         .file_name()

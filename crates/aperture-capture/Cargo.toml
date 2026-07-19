@@ -12,6 +12,9 @@ aperture-core.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+# Audio capture: cpal drives the mic + WASAPI loopback streams; hound writes WAV.
+cpal = "0.15"
+hound = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
