@@ -24,8 +24,8 @@ use eframe::egui::{
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 780.0])
-            .with_min_inner_size([900.0, 600.0])
+            .with_inner_size([920.0, 720.0])
+            .with_min_inner_size([740.0, 560.0])
             // Transparent so the recording controller's rounded corners read as
             // rounded (the borderless window itself is a rectangle). The editor
             // panels are opaque, so this is invisible outside the controller.
@@ -112,6 +112,8 @@ struct ApertureApp {
     /// Tracks whether the window is currently morphed into the controller, so
     /// the enter/exit transitions each fire exactly once.
     window_is_controller: bool,
+    /// One-shot: whether we've asked DWM for a dark title bar yet.
+    titlebar_dark: bool,
     /// Current controller window width; widened while a confirm chip is shown.
     ctrl_width: f32,
     /// Sticky controller position (outer top-left, in points): where the user
@@ -196,6 +198,7 @@ impl Default for ApertureApp {
             pause_open: None,
             confirm: None,
             window_is_controller: false,
+            titlebar_dark: false,
             ctrl_width: CTRL_PILL_W,
             ctrl_pos: load_ctrl_pos(),
             ctrl_settled: false,
@@ -248,6 +251,13 @@ impl Default for ApertureApp {
 
 impl eframe::App for ApertureApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Re-assert our theme every frame so eframe's system-theme following can
+        // never repaint the window in light mode.
+        apply_theme(ctx);
+        if !self.titlebar_dark {
+            set_dark_titlebar(frame);
+            self.titlebar_dark = true;
+        }
         self.poll_export();
         self.poll_preview();
 
@@ -374,11 +384,11 @@ impl ApertureApp {
     fn home_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.ensure_sources();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(22.0);
+            ui.add_space(16.0);
             ui.vertical_centered(|ui| {
-                ui.set_max_width(720.0);
+                ui.set_max_width(820.0);
                 ui.scope(|ui| {
-                    ui.set_width(720.0);
+                    ui.set_width(820.0);
 
                     ui.label(egui::RichText::new("New recording").size(24.0).strong());
                     ui.add_space(3.0);
@@ -594,7 +604,7 @@ impl ApertureApp {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
             }
-            None => ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1120.0, 780.0))),
+            None => ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(920.0, 720.0))),
         }
     }
 
@@ -1917,6 +1927,34 @@ fn set_capture_excluded(frame: &eframe::Frame, on: bool) {
 #[cfg(not(windows))]
 fn set_capture_excluded(_frame: &eframe::Frame, _on: bool) {}
 
+/// Ask DWM to paint the window's title bar in dark mode, so the OS chrome
+/// matches our dark theme instead of the system's (possibly light) default.
+#[cfg(windows)]
+fn set_dark_titlebar(frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{BOOL, HWND, TRUE};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+
+    let Ok(handle) = frame.window_handle() else {
+        return;
+    };
+    if let RawWindowHandle::Win32(h) = handle.as_raw() {
+        let hwnd = HWND(h.hwnd.get() as *mut core::ffi::c_void);
+        let on: BOOL = TRUE;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &on as *const BOOL as *const core::ffi::c_void,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_dark_titlebar(_frame: &eframe::Frame) {}
+
 // ---- recording-controller icons (all vector-drawn) ------------------------
 
 /// Which glyph a controller button paints.
@@ -2172,6 +2210,10 @@ const CTRL_CHIP_GAP: f32 = 7.0;
 /// main window (home + editor).
 fn apply_theme(ctx: &egui::Context) {
     use egui::{FontId, Margin, TextStyle};
+
+    // Force dark regardless of the OS theme — and do it first, so the custom
+    // visuals below land in the dark slot (not whatever the system picked).
+    ctx.set_theme(egui::ThemePreference::Dark);
 
     let mut v = egui::Visuals::dark();
     v.override_text_color = Some(TEXT);
