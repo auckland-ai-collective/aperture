@@ -259,18 +259,25 @@ pub fn build_command(project: &Project, output: &str) -> RenderCommand {
     let mut filter_complex = graph.filter_complex;
     let audio_map: Option<String> = match audio.len() {
         0 => None,
-        1 => Some(format!("{audio_base}:a")),
         n => {
-            // Resample every track to a common rate, then mix them down.
-            let mut mix = String::from(";");
+            // Every track — even a lone one — goes through the chain so the
+            // output layout is normalized. A mono capture device reports its
+            // layout as "1 channels (FL)", which ffmpeg's AAC encoder refuses
+            // ("Unsupported channel layout"), failing the whole render with an
+            // empty file. Mapping `N:a` straight to the encoder is what used to
+            // trip that; `aformat` gives AAC something it will accept.
+            let mut chain = String::from(";");
             for k in 0..n {
-                mix += &format!("[{}:a]aresample=48000[aud{k}];", audio_base + k);
+                chain += &format!("[{}:a]aresample=48000[aud{k}];", audio_base + k);
             }
             for k in 0..n {
-                mix += &format!("[aud{k}]");
+                chain += &format!("[aud{k}]");
             }
-            mix += &format!("amix=inputs={n}:normalize=0[aout]");
-            filter_complex.push_str(&mix);
+            if n > 1 {
+                chain += &format!("amix=inputs={n}:normalize=0,");
+            }
+            chain += "aformat=sample_fmts=fltp:channel_layouts=stereo[aout]";
+            filter_complex.push_str(&chain);
             Some("[aout]".into())
         }
     };
@@ -309,6 +316,13 @@ pub fn build_command(project: &Project, output: &str) -> RenderCommand {
     args.extend(["-pix_fmt".into(), "yuv420p".into()]);
     if audio_map.is_some() {
         args.extend(["-c:a".into(), "aac".into()]);
+        // NB: do *not* add `-shortest` here. Capture stops the screen grabber
+        // before the audio streams, so tracks outlive the video by a few
+        // hundred ms and clamping looks tempting — but the styled background is
+        // an infinite `gradients` source, and `-shortest` resolves the end
+        // condition against it, producing "at least one of its streams received
+        // no packets" and no output file at all. The trailing audio is
+        // cosmetic; a broken render is not.
     }
     args.extend([
         "-movflags".into(),
@@ -412,8 +426,45 @@ mod tests {
         p.source.audio_paths = vec!["mic.wav".into()];
         let cmd = build_command(&p, "out.mp4");
         assert!(cmd.args.iter().any(|a| a == "mic.wav"));
-        assert!(cmd.args.iter().any(|a| a == "1:a"));
+        // The track is routed through the filter chain, not mapped as `1:a`
+        // directly — see `every_audio_path_normalizes_channel_layout`.
+        assert!(cmd.args.iter().any(|a| a.contains("[1:a]aresample=48000")));
+        assert!(cmd.args.iter().any(|a| a == "[aout]"));
         assert!(cmd.args.iter().any(|a| a == "aac"));
+    }
+
+    /// Regression: a mono capture device reports its layout as "1 channels
+    /// (FL)", which ffmpeg's AAC encoder rejects outright — the render then
+    /// fails with "at least one of its streams received no packets" and writes
+    /// a zero-byte file. Every audio path must end in an `aformat` that hands
+    /// AAC a layout it accepts, whether there is one track or several.
+    #[test]
+    fn every_audio_path_normalizes_channel_layout() {
+        for tracks in [
+            vec!["mic.wav".into()],
+            vec!["mic.wav".into(), "system.wav".into()],
+        ] {
+            let mut p = base();
+            p.style.background = Background::None;
+            let n = tracks.len();
+            p.source.audio_paths = tracks;
+            let cmd = build_command(&p, "out.mp4");
+            assert!(
+                cmd.args
+                    .iter()
+                    .any(|a| a.contains("aformat=sample_fmts=fltp:channel_layouts=stereo[aout]")),
+                "{n} track(s): audio chain must normalize the channel layout"
+            );
+            // And every `-map` target must be a filter label: mapping a raw
+            // input stream would bypass the normalizing chain entirely.
+            let mapped: Vec<&String> = cmd
+                .args
+                .windows(2)
+                .filter(|w| w[0] == "-map")
+                .map(|w| &w[1])
+                .collect();
+            assert_eq!(mapped, vec!["[v]", "[aout]"], "{n} track(s): unexpected -map targets");
+        }
     }
 
     #[test]

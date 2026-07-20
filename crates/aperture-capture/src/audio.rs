@@ -162,6 +162,9 @@ pub struct AudioTrackReport {
     /// Milliseconds from the recording's start monotonic clock to when this
     /// track's stream began playing — the measured audio start offset.
     pub start_offset_ms: f64,
+    /// Silence (ms) prepended to the WAV to cancel `start_offset_ms`, so the
+    /// file's t=0 is the recording origin. See [`align_track_to_origin`].
+    pub lead_silence_ms: f64,
 }
 
 impl AudioTrackReport {
@@ -241,10 +244,22 @@ impl AudioRecorder {
                     let _ = writer.finalize();
                 }
             }
-            // Read each finalized WAV back for its true frame count/duration.
+            // Align each track to the recording origin *before* measuring it,
+            // so the reported duration is the one the renderer will actually
+            // mux (see `align_track_to_origin`).
             let mut reports = Vec::new();
             for (kind, path) in tracks {
-                reports.push(track_report(kind, path, start_offset_ms));
+                let lead = match align_track_to_origin(&path, start_offset_ms) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        tracing::warn!(
+                            "could not origin-align {}: {e:#}; audio will lead video by {start_offset_ms:.0}ms",
+                            path.display()
+                        );
+                        0.0
+                    }
+                };
+                reports.push(track_report(kind, path, start_offset_ms, lead));
             }
             *p2.lock().unwrap() = reports;
         });
@@ -266,9 +281,70 @@ impl AudioRecorder {
     }
 }
 
+/// Prepend `offset_ms` of silence to `path` so the file's first sample is the
+/// recording origin. Returns the silence actually written, in ms.
+///
+/// Opening a capture device takes real time (~145 ms for CoreAudio on an M-series
+/// Mac), so a track's first sample corresponds to `start_offset_ms` *after* the
+/// video's first frame. The renderer muxes every audio input from t=0 and has
+/// no offset to work with — `SourceClip` carries paths only — so without this
+/// the whole track plays that much early. Audio leading video is the more
+/// perceptible direction (detectable around 45 ms), and a ~145 ms lead is
+/// plainly audible as narration landing before the click it describes.
+///
+/// Padding the file, rather than delaying at render time, keeps the fix in one
+/// place for every front-end (CLI, GUI, MCP) and leaves the WAV correct for any
+/// other consumer. `start_offset_ms` stays in telemetry as the measured device
+/// latency; `lead_silence_ms` records what was done about it.
+fn align_track_to_origin(path: &Path, offset_ms: f64) -> anyhow::Result<f64> {
+    use anyhow::Context;
+
+    let reader = hound::WavReader::open(path)
+        .with_context(|| format!("reopening {}", path.display()))?;
+    let spec = reader.spec();
+    if spec.sample_rate == 0 || spec.channels == 0 {
+        return Ok(0.0);
+    }
+    // Sub-millisecond offsets are below any perceptual threshold and not worth
+    // rewriting the file for.
+    let frames = ((offset_ms / 1000.0) * spec.sample_rate as f64).round() as i64;
+    if frames <= 0 {
+        return Ok(0.0);
+    }
+
+    let samples: Vec<f32> = reader
+        .into_samples::<f32>()
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("reading samples from {}", path.display()))?;
+
+    // Write beside the original, then swap, so a failure part-way through never
+    // leaves a truncated recording in place of a good one.
+    let tmp = path.with_extension("aligning.wav");
+    {
+        let mut writer = hound::WavWriter::create(&tmp, spec)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        for _ in 0..(frames * spec.channels as i64) {
+            writer.write_sample(0.0f32)?;
+        }
+        for s in samples {
+            writer.write_sample(s)?;
+        }
+        writer.finalize()?;
+    }
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("replacing {} with the aligned track", path.display()))?;
+
+    Ok(frames as f64 * 1000.0 / spec.sample_rate as f64)
+}
+
 /// Read a finalized WAV back for its spec and length; degrade gracefully to a
 /// zero-length report if it can't be reopened.
-fn track_report(kind: &str, path: PathBuf, start_offset_ms: f64) -> AudioTrackReport {
+fn track_report(
+    kind: &str,
+    path: PathBuf,
+    start_offset_ms: f64,
+    lead_silence_ms: f64,
+) -> AudioTrackReport {
     let (sample_rate, channels, frames) = match hound::WavReader::open(&path) {
         Ok(r) => {
             let spec = r.spec();
@@ -293,6 +369,7 @@ fn track_report(kind: &str, path: PathBuf, start_offset_ms: f64) -> AudioTrackRe
         frames,
         duration,
         start_offset_ms,
+        lead_silence_ms,
     }
 }
 
