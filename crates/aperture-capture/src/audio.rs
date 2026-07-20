@@ -63,7 +63,18 @@ pub fn default_input_device() -> Option<String> {
 }
 
 /// Whether system-audio (loopback) capture is available on this machine.
+///
+/// The loopback trick below — opening an *input* stream on an *output* device —
+/// is a WASAPI feature. CoreAudio has no equivalent: capturing desktop sound on
+/// macOS needs either a virtual output device (BlackHole, Loopback) or a
+/// ScreenCaptureKit audio tap, neither of which is wired up yet. Reporting
+/// `false` here is what makes the UI tell the truth: the front-ends use this to
+/// disable the "capture desktop sound" toggle and show a warning, instead of
+/// silently recording nothing.
 pub fn system_audio_available() -> bool {
+    if cfg!(target_os = "macos") {
+        return false;
+    }
     cpal::default_host().default_output_device().is_some()
 }
 

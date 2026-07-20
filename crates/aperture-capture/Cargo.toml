@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Aperture screen + input-event capture. Windows-first (ffmpeg gdigrab + Win32 event hooks)."
+description = "Aperture screen + input-event capture. ffmpeg grabbers (gdigrab / avfoundation) + native Win32 / CoreGraphics event polling."
 
 [dependencies]
 aperture-core.workspace = true
@@ -13,9 +13,15 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-# Audio capture: cpal drives the mic + WASAPI loopback streams; hound writes WAV.
+# Audio capture: cpal drives the mic (+ WASAPI loopback on Windows); hound writes WAV.
 cpal = "0.15"
 hound = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Display enumeration + cursor/button/key state polling (no Accessibility grant
+# needed — see `events_mac.rs`). Pinned to the version already in the tree.
+core-graphics = "0.23"
+core-foundation = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

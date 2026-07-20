@@ -22,7 +22,7 @@ layout:
 | `aperture-core` | Non-destructive project model, geometry, input-event stream. Pure data + logic. | Shared |
 | `aperture-autozoom` | Click/movement-driven auto-zoom engine (the differentiator). Pure. | Shared |
 | `aperture-cursor` | Cursor smoothing (1€ filter) + resampling. Pure. | Shared |
-| `aperture-capture` | Screen + input-event capture behind thin traits. | Windows-first |
+| `aperture-capture` | Screen + input-event capture behind thin traits. | Windows + macOS |
 | `aperture-render` | Offline compositor: project → ffmpeg filter graph → MP4. | Shared |
 | `aperture-project` | Shared project-editing operations (used by both front-ends). | Shared |
 | `aperture-cli` | `aperture` — the scriptable command-line front-end. | Shared |
@@ -53,11 +53,21 @@ background, drop shadow, portrait reframe).
 
 ## Requirements
 
-- **Rust** 1.85+ with the MSVC toolchain **and a working C linker + Windows SDK**
-  (Visual Studio Build Tools → *Desktop development with C++*, including the
-  Windows 11 SDK). Without the SDK, `link.exe`/`kernel32.lib` are missing and
-  nothing — not even proc-macro build scripts — will link.
+- **Rust** 1.85+.
 - **ffmpeg / ffprobe** on `PATH` (used for capture and rendering in P0).
+
+**On Windows**, the MSVC toolchain needs a working C linker + Windows SDK
+(Visual Studio Build Tools → *Desktop development with C++*, including the
+Windows 11 SDK). Without the SDK, `link.exe`/`kernel32.lib` are missing and
+nothing — not even proc-macro build scripts — will link.
+
+**On macOS**, grant **Screen Recording** to whichever app launches Aperture
+(Terminal, your IDE, or the built binary) under *System Settings → Privacy &
+Security → Screen Recording*. Without it ffmpeg's avfoundation grabber blocks
+instead of failing, so a recording that hangs at startup is almost always a
+missing grant. Input capture needs **no** Accessibility permission — see
+`events_mac.rs` for why. `ffmpeg` from Homebrew (`brew install ffmpeg`) is
+built with the GPL filters (`boxblur`, `gradients`) the renderer relies on.
 
 ## Build & test
 
@@ -144,7 +154,7 @@ Example client registration:
 ## Scope of this slice
 
 **Implemented (P0 core):** cross-platform project model; native cursor/click
-capture (Windows); full-screen/region/window screen capture; auto-zoom engine;
+capture (Windows + macOS); full-screen/region/window screen capture; auto-zoom engine;
 manual zoom regions; redaction (blur/pixelate/black, survives pan/zoom);
 background/padding/shadow styling; aspect switch (16:9 / 9:16 / 1:1);
 non-destructive save/load; MP4 export up to 4K; **desktop app** + CLI + MCP.
@@ -156,5 +166,17 @@ yet drawn), and rounded corners are the planned follow-ups. Window capture is
 picked from a list today; a live crosshair "hover a window to highlight it"
 overlay is a planned enhancement. The in-app preview
 plays a rendered low-res proxy (fast to build, a few seconds) rather than a
-real-time GPU preview — that live compositor is a later milestone. macOS capture
-backends are stubbed behind the shared traits.
+real-time GPU preview — that live compositor is a later milestone.
+
+**macOS specifics.** Capture runs on avfoundation (screen device resolved at
+runtime, never hardcoded — the index shifts as cameras come and go), with
+display/window enumeration via CoreGraphics and input capture by polling
+`CGEventSource` state. Region and window capture are a full-display grab plus a
+`crop`, since avfoundation cannot target either directly; a window that moves
+mid-recording therefore won't be followed. **System audio is not available**:
+the loopback path is a WASAPI feature with no CoreAudio equivalent, so
+`system_audio_available()` reports `false` and the UI disables the toggle rather
+than silently recording nothing — capturing desktop sound needs a virtual output
+device (BlackHole/Loopback) or a ScreenCaptureKit tap. Hardware encoding is
+deliberately *not* used: `h264_videotoolbox` measured slower than `libx264` on
+screen content and produced files ~11× larger at comparable settings.

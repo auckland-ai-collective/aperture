@@ -98,17 +98,25 @@ fn event_time(e: &InputEvent) -> f64 {
 #[path = "events_win.rs"]
 mod events_impl;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "events_mac.rs"]
+mod events_impl;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 #[path = "events_stub.rs"]
 mod events_impl;
 
 #[cfg(windows)]
 #[path = "screens_win.rs"]
-mod screens_impl;
+pub(crate) mod screens_impl;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "screens_mac.rs"]
+pub(crate) mod screens_impl;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 #[path = "screens_stub.rs"]
-mod screens_impl;
+pub(crate) mod screens_impl;
 
 pub use events_impl::EventCapture;
 pub use screens_impl::{list_monitors, list_windows};

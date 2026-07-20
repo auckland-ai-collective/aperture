@@ -149,7 +149,7 @@ impl Default for ApertureApp {
             monitor_thumbs: Vec::new(),
             window_thumbs: std::collections::HashMap::new(),
             requested_window_thumbs: std::collections::HashSet::new(),
-            thumbs_dir: PathBuf::from("recordings/.thumbs"),
+            thumbs_dir: recordings_root().join(".thumbs"),
             sources_loaded: false,
             audio_inputs: Vec::new(),
             selected_mic: None,
@@ -949,7 +949,11 @@ impl ApertureApp {
             self.begin_export();
         }
         if let Some(out) = self.last_export.clone() {
-            if ui.button(format!("▶ Open {}", out.file_name().unwrap().to_string_lossy())).clicked() {
+            let label = out
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| out.display().to_string());
+            if ui.button(format!("▶ Open {label}")).clicked() {
                 open_file(&out);
             }
             if ui.button("📂 Open containing folder").clicked() {
@@ -1426,7 +1430,34 @@ fn new_project_dir(name: &str) -> PathBuf {
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '-' })
         .collect();
-    PathBuf::from("recordings").join(format!("{slug}-{stamp}"))
+    recordings_root().join(format!("{slug}-{stamp}"))
+}
+
+/// Where recordings live.
+///
+/// Prefers `./recordings` when the working directory is somewhere we can
+/// actually write — that keeps `cargo run` and the CLI putting projects in the
+/// same familiar place. Launched from Finder as a bundled `.app` the working
+/// directory is `/`, so fall back to a real user-writable location instead of
+/// failing to create the project folder.
+fn recordings_root() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir() {
+        let writable = cwd.parent().is_some()
+            && !cwd
+                .metadata()
+                .map(|m| m.permissions().readonly())
+                .unwrap_or(true);
+        if writable {
+            return cwd.join("recordings");
+        }
+    }
+    // `~/Movies/Aperture` on macOS, `~/Aperture` elsewhere; `./recordings` if
+    // we cannot even resolve a home directory.
+    match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(home) if cfg!(target_os = "macos") => home.join("Movies").join("Aperture"),
+        Some(home) => home.join("Aperture"),
+        None => PathBuf::from("recordings"),
+    }
 }
 
 /// Extract the first frame to `png` via ffmpeg and decode it to RGBA.
