@@ -250,7 +250,7 @@ checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
 
 [[package]]
 name = "aperture-autozoom"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "aperture-core",
  "serde",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "aperture-capture"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "aperture-core",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "aperture-cli"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "aperture-autozoom",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "aperture-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "aperture-cursor"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "aperture-core",
  "serde",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "aperture-gui"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "aperture-autozoom",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "aperture-mcp"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "aperture-autozoom",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "aperture-project"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "aperture-autozoom",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "aperture-render"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "aperture-core",

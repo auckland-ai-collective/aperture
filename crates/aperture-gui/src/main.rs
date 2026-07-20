@@ -678,8 +678,8 @@ impl ApertureApp {
             );
             let resp = ui.interact(chip, egui::Id::new("ctrl-confirm"), Sense::click());
             let (base, label) = match kind {
-                Confirm::Restart => (Color32::from_rgb(64, 64, 72), "Confirm restart"),
-                Confirm::Trash => (Color32::from_rgb(150, 44, 40), "Confirm delete"),
+                Confirm::Restart => (Color32::from_rgb(64, 64, 72), "Confirm"),
+                Confirm::Trash => (Color32::from_rgb(150, 44, 40), "Confirm"),
             };
             let fill = if resp.hovered() { lighten(base, 20) } else { base };
             ui.painter().rect_filled(chip, Rounding::same(7.0), fill);
@@ -2078,7 +2078,7 @@ const ACCENT: Color32 = Color32::from_rgb(90, 170, 255);
 // Recording-controller geometry (logical points).
 const CTRL_PILL_W: f32 = 60.0;
 const CTRL_PILL_H: f32 = 224.0;
-const CTRL_CHIP_W: f32 = 106.0;
+const CTRL_CHIP_W: f32 = 68.0;
 const CTRL_CHIP_GAP: f32 = 7.0;
 
 /// Decode a PNG file into an egui texture.
