@@ -114,6 +114,16 @@ struct ApertureApp {
     window_is_controller: bool,
     /// Current controller window width; widened while a confirm chip is shown.
     ctrl_width: f32,
+    /// Sticky controller position (outer top-left, in points): where the user
+    /// last dragged the bar. Reused for every future recording and persisted
+    /// across launches. `None` until the first recording picks a default.
+    ctrl_pos: Option<Pos2>,
+    /// Whether the controller window has reached its target position after the
+    /// morph, so we only treat *later* moves as deliberate user drags.
+    ctrl_settled: bool,
+    /// The editor window's rect (outer top-left + inner size) captured at record
+    /// start, restored when recording completes.
+    editor_rect: Option<(Pos2, Vec2)>,
 
     // Source picker
     source_mode: SourceMode,
@@ -186,7 +196,10 @@ impl Default for ApertureApp {
             pause_open: None,
             confirm: None,
             window_is_controller: false,
-            ctrl_width: 84.0,
+            ctrl_width: CTRL_PILL_W,
+            ctrl_pos: load_ctrl_pos(),
+            ctrl_settled: false,
+            editor_rect: None,
             source_mode: SourceMode::Monitor,
             monitors: Vec::new(),
             windows_list: Vec::new(),
@@ -259,6 +272,19 @@ impl eframe::App for ApertureApp {
             if (self.ctrl_width - want_w).abs() > 0.5 {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(want_w, CTRL_PILL_H)));
                 self.ctrl_width = want_w;
+            }
+            // Track the bar's position: once it has settled at the target, treat
+            // any further move as a user drag and remember it (persisted on stop).
+            if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                let pos = outer.min;
+                let target = self.ctrl_pos.unwrap_or(pos);
+                if !self.ctrl_settled {
+                    if (pos - target).length() <= 4.0 {
+                        self.ctrl_settled = true;
+                    }
+                } else if self.ctrl_pos.map_or(true, |p| (p - pos).length() > 0.5) {
+                    self.ctrl_pos = Some(pos);
+                }
             }
             // Transparent panel so the rounded bar (painted in controller_ui)
             // shows against the transparent window corners.
@@ -479,22 +505,45 @@ impl ApertureApp {
     /// Morph the main window into a small always-on-top vertical bar docked at
     /// the left of the active monitor, and hide it from screen capture.
     fn enter_controller_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let (x, y) = self.controller_origin(CTRL_PILL_H);
+        // Remember where (and how big) the editor window is, to restore on stop.
+        let (outer, inner) =
+            ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
+        if let (Some(o), Some(inr)) = (outer, inner) {
+            self.editor_rect = Some((o.min, inr.size()));
+        }
+        // Dock at the sticky position if the user has one, else the default
+        // left-centre of the active monitor (which then becomes sticky).
+        let target = self.ctrl_pos.unwrap_or_else(|| {
+            let (x, y) = self.controller_origin(CTRL_PILL_H);
+            Pos2::new(x, y)
+        });
+        self.ctrl_pos = Some(target);
+        self.ctrl_settled = false;
         self.confirm = None;
         self.ctrl_width = CTRL_PILL_W;
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(CTRL_PILL_W, CTRL_PILL_H)));
-        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target));
         set_capture_excluded(frame, true);
     }
 
-    /// Restore the full editor window after recording ends.
-    fn exit_controller_window(&self, ctx: &egui::Context, frame: &eframe::Frame) {
+    /// Restore the full editor window (position + size) after recording ends,
+    /// and persist the controller's position for next time.
+    fn exit_controller_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         set_capture_excluded(frame, false);
+        if let Some(p) = self.ctrl_pos {
+            save_ctrl_pos(p);
+        }
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1120.0, 780.0)));
+        match self.editor_rect.take() {
+            Some((pos, size)) => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+            }
+            None => ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1120.0, 780.0))),
+        }
     }
 
     /// Top-left corner for the controller bar: left edge of the active monitor,
@@ -1983,6 +2032,24 @@ fn recordings_root() -> PathBuf {
         Some(home) => home.join("Aperture"),
         None => PathBuf::from("recordings"),
     }
+}
+
+/// Where the sticky recording-controller position is remembered between runs.
+fn ctrl_pos_path() -> PathBuf {
+    recordings_root().join("controller-pos.txt")
+}
+
+/// Load the last controller position (`"x,y"`), if one was saved.
+fn load_ctrl_pos() -> Option<Pos2> {
+    let s = std::fs::read_to_string(ctrl_pos_path()).ok()?;
+    let (x, y) = s.trim().split_once(',')?;
+    Some(Pos2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+/// Persist the controller position so future recordings dock there too.
+fn save_ctrl_pos(p: Pos2) {
+    let _ = std::fs::create_dir_all(recordings_root());
+    let _ = std::fs::write(ctrl_pos_path(), format!("{},{}", p.x, p.y));
 }
 
 /// Extract the first frame to `png` via ffmpeg and decode it to RGBA.
