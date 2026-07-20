@@ -25,3 +25,13 @@ rfd = "0.15"
 rodio = { version = "0.19", default-features = false, features = ["wav"] }
 # Local-time ISO date for default export filenames.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(windows)'.dependencies]
+# The recording controller morphs the main window and hides it from screen
+# capture. We need the native HWND (via eframe's raw-window-handle) and
+# SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) to keep the bar off the video.
+raw-window-handle = "0.6"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }

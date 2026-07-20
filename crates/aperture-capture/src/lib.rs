@@ -19,12 +19,14 @@ use serde::Serialize;
 pub mod audio;
 pub mod ffmpeg;
 pub mod screens;
+pub mod splice;
 pub use audio::{
     default_input_device, list_input_devices, system_audio_available, AudioRecorder, AudioSettings,
     AudioTrackReport, LevelMeter,
 };
 pub use ffmpeg::{grab_thumbnail, probe_source, CaptureTarget, ScreenCapture};
 pub use screens::{MonitorInfo, WindowInfo};
+pub use splice::{remap_events, splice_out_pauses};
 
 /// Schema version for `telemetry.json`.
 pub const TELEMETRY_SCHEMA: u32 = 1;

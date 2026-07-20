@@ -16,7 +16,7 @@ use aperture_capture::{
 use aperture_core::{Aspect, Background, Project, Rect as SRect, RedactionStyle};
 use aperture_project as ops;
 use chrono::TimeZone;
-use eframe::egui::{self, Color32, Pos2, Rect as ERect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, Pos2, Rect as ERect, Sense, Stroke, Vec2, ViewportCommand};
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -37,6 +37,15 @@ fn main() -> eframe::Result<()> {
 enum Screen {
     Home,
     Editor,
+}
+
+/// Where the recording controller is in its lifecycle. Anything other than
+/// `Idle` means capture is live and the window is morphed into the little bar.
+#[derive(PartialEq, Clone, Copy)]
+enum RecState {
+    Idle,
+    Recording,
+    Paused,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -73,6 +82,18 @@ struct ApertureApp {
     fps: f64,
     session: Option<RecordingSession>,
     record_started: Option<Instant>,
+
+    // Recording controller (Loom-style bar)
+    rec_state: RecState,
+    /// Completed `(pause, resume)` spans, in raw seconds from record start.
+    pauses: Vec<(f64, f64)>,
+    /// Start of an in-progress pause, if currently paused.
+    pause_open: Option<f64>,
+    /// Whether Restart is showing its inline discard confirmation.
+    confirm_restart: bool,
+    /// Tracks whether the window is currently morphed into the controller, so
+    /// the enter/exit transitions each fire exactly once.
+    window_is_controller: bool,
 
     // Source picker
     source_mode: SourceMode,
@@ -140,6 +161,11 @@ impl Default for ApertureApp {
             fps: 60.0,
             session: None,
             record_started: None,
+            rec_state: RecState::Idle,
+            pauses: Vec::new(),
+            pause_open: None,
+            confirm_restart: false,
+            window_is_controller: false,
             source_mode: SourceMode::Monitor,
             monitors: Vec::new(),
             windows_list: Vec::new(),
@@ -187,9 +213,26 @@ impl Default for ApertureApp {
 }
 
 impl eframe::App for ApertureApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_export();
         self.poll_preview();
+
+        // Morph the window into the controller bar (and back) exactly once per
+        // transition, so a live recording never sits in-shot.
+        let want_controller = self.rec_state != RecState::Idle;
+        if want_controller && !self.window_is_controller {
+            self.enter_controller_window(ctx, frame);
+            self.window_is_controller = true;
+        } else if !want_controller && self.window_is_controller {
+            self.exit_controller_window(ctx, frame);
+            self.window_is_controller = false;
+        }
+        if self.window_is_controller {
+            egui::CentralPanel::default().show(ctx, |ui| self.controller_ui(ui, ctx));
+            ctx.request_repaint(); // keep the elapsed timer ticking
+            return;
+        }
+
         if self.exporting
             || self.building_preview
             || self.playing
@@ -237,26 +280,6 @@ impl ApertureApp {
         ui.add_space(20.0);
         ui.vertical_centered(|ui| {
             ui.set_max_width(780.0);
-
-            if let Some(started) = self.record_started {
-                let secs = started.elapsed().as_secs_f64();
-                ui.add_space(30.0);
-                ui.heading(egui::RichText::new("● Recording").color(Color32::from_rgb(230, 70, 70)));
-                ui.label(format!("{secs:5.1}s"));
-                ui.add_space(16.0);
-                if ui
-                    .add_sized([200.0, 44.0], egui::Button::new("■  Stop & edit"))
-                    .clicked()
-                {
-                    self.stop_recording(ctx);
-                }
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("Tip: move this window off the area you care about.")
-                        .weak(),
-                );
-                return;
-            }
 
             self.ensure_sources();
 
@@ -322,11 +345,171 @@ impl ApertureApp {
                 self.project_dir = dir;
                 self.session = Some(session);
                 self.record_started = Some(Instant::now());
+                self.pauses.clear();
+                self.pause_open = None;
+                self.confirm_restart = false;
+                self.rec_state = RecState::Recording;
                 self.status = "Recording…".into();
                 ctx.request_repaint();
             }
-            Err(e) => self.status = format!("Failed to start recording: {e:#}"),
+            Err(e) => {
+                self.rec_state = RecState::Idle;
+                self.status = format!("Failed to start recording: {e:#}");
+            }
         }
+    }
+
+    // ---- recording controller -------------------------------------------
+
+    /// Raw seconds since capture started (includes paused time).
+    fn raw_elapsed(&self) -> f64 {
+        self.record_started
+            .map(|i| i.elapsed().as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    /// Elapsed time with paused spans removed — what the controller shows.
+    fn effective_elapsed(&self) -> f64 {
+        let raw = self.raw_elapsed();
+        let mut paused: f64 = self.pauses.iter().map(|(s, e)| e - s).sum();
+        if let Some(s) = self.pause_open {
+            paused += (raw - s).max(0.0);
+        }
+        (raw - paused).max(0.0)
+    }
+
+    /// Toggle pause/resume. Capture keeps running; we only record the span so
+    /// it can be cut out at Stop (see `aperture_capture::splice_out_pauses`).
+    fn toggle_pause(&mut self) {
+        match self.rec_state {
+            RecState::Recording => {
+                self.pause_open = Some(self.raw_elapsed());
+                self.rec_state = RecState::Paused;
+                self.status = "Paused.".into();
+            }
+            RecState::Paused => {
+                if let Some(s) = self.pause_open.take() {
+                    self.pauses.push((s, self.raw_elapsed()));
+                }
+                self.rec_state = RecState::Recording;
+                self.status = "Recording…".into();
+            }
+            RecState::Idle => {}
+        }
+    }
+
+    /// Discard everything captured so far and start a brand-new recording,
+    /// staying in the controller. Wired to Restart's confirmation.
+    fn restart_recording(&mut self, ctx: &egui::Context) {
+        if let Some(session) = self.session.take() {
+            let _ = session.stop(); // finalize then throw away
+        }
+        let old_dir = std::mem::take(&mut self.project_dir);
+        if old_dir.exists() {
+            let _ = std::fs::remove_dir_all(&old_dir);
+        }
+        self.record_started = None;
+        self.pauses.clear();
+        self.pause_open = None;
+        self.confirm_restart = false;
+        // Re-arm; start_recording flips rec_state back to Recording on success.
+        self.start_recording(ctx);
+    }
+
+    /// Morph the main window into a small always-on-top vertical bar docked at
+    /// the left of the active monitor, and hide it from screen capture.
+    fn enter_controller_window(&self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let (w, h) = (76.0_f32, 300.0_f32);
+        let (x, y) = self.controller_origin(h);
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(w, h)));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
+        set_capture_excluded(frame, true);
+    }
+
+    /// Restore the full editor window after recording ends.
+    fn exit_controller_window(&self, ctx: &egui::Context, frame: &eframe::Frame) {
+        set_capture_excluded(frame, false);
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1120.0, 780.0)));
+    }
+
+    /// Top-left corner for the controller bar: left edge of the active monitor,
+    /// vertically centered. Falls back to a sane default with no monitor info.
+    fn controller_origin(&self, h: f32) -> (f32, f32) {
+        let m = self
+            .monitors
+            .get(self.selected_monitor)
+            .or_else(|| self.monitors.iter().find(|m| m.primary))
+            .or_else(|| self.monitors.first());
+        match m {
+            Some(m) => {
+                let x = m.bounds.x as f32 + 24.0;
+                let y = m.bounds.y as f32 + ((m.bounds.height as f32 - h) * 0.5).max(0.0);
+                (x, y)
+            }
+            None => (24.0, 200.0),
+        }
+    }
+
+    /// The Loom-style vertical controller shown while recording.
+    fn controller_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let paused = self.rec_state == RecState::Paused;
+        ui.vertical_centered(|ui| {
+            ui.add_space(8.0);
+            let dot = if paused {
+                Color32::from_rgb(230, 200, 60)
+            } else {
+                Color32::from_rgb(230, 70, 70)
+            };
+            ui.label(egui::RichText::new("●").color(dot).size(20.0));
+            let t = self.effective_elapsed() as u64;
+            ui.label(egui::RichText::new(format!("{:02}:{:02}", t / 60, t % 60)).monospace());
+            if paused {
+                ui.label(egui::RichText::new("paused").weak().small());
+            }
+            ui.add_space(10.0);
+
+            let bw = Vec2::new(60.0, 34.0);
+            let plabel = if paused { "▶" } else { "⏸" };
+            let ptip = if paused { "Resume" } else { "Pause" };
+            if ui.add_sized(bw, egui::Button::new(plabel)).on_hover_text(ptip).clicked() {
+                self.toggle_pause();
+            }
+            ui.add_space(4.0);
+            if ui
+                .add_sized(bw, egui::Button::new("■"))
+                .on_hover_text("Stop & edit")
+                .clicked()
+            {
+                self.stop_recording(ctx);
+            }
+            ui.add_space(8.0);
+
+            if self.confirm_restart {
+                ui.label(
+                    egui::RichText::new("discard?")
+                        .small()
+                        .color(Color32::from_rgb(230, 120, 120)),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("✓").on_hover_text("Discard & restart").clicked() {
+                        self.restart_recording(ctx);
+                    }
+                    if ui.button("✕").on_hover_text("Cancel").clicked() {
+                        self.confirm_restart = false;
+                    }
+                });
+            } else if ui
+                .add_sized(bw, egui::Button::new("↻"))
+                .on_hover_text("Restart (discard & re-record)")
+                .clicked()
+            {
+                self.confirm_restart = true;
+            }
+        });
     }
 
     // ---- source picker ---------------------------------------------------
@@ -728,7 +911,13 @@ impl ApertureApp {
         let Some(session) = self.session.take() else {
             return;
         };
+        // Close an open pause span at stop time; leave the controller.
+        if let Some(s) = self.pause_open.take() {
+            self.pauses.push((s, self.raw_elapsed()));
+        }
         self.record_started = None;
+        self.confirm_restart = false;
+        self.rec_state = RecState::Idle;
         self.status = "Finishing capture…".into();
 
         let (mut source, _stream) = match session.stop() {
@@ -738,6 +927,25 @@ impl ApertureApp {
                 return;
             }
         };
+
+        // Cut every paused span out of the video, audio, and event stream so the
+        // final recording has no gap. `source.*_path`s are still absolute here.
+        if !self.pauses.is_empty() {
+            let video = self.project_dir.join("raw.mp4");
+            let events = self.project_dir.join("events.json");
+            let audio = source.audio_paths.clone();
+            match aperture_capture::splice_out_pauses(
+                &video,
+                &audio,
+                Some(&events),
+                &self.pauses,
+                source.fps,
+            ) {
+                Ok(new_dur) => source.duration = new_dur,
+                Err(e) => self.status = format!("Pause trim failed: {e:#}"),
+            }
+        }
+
         source.video_path = PathBuf::from("raw.mp4");
         source.events_path = Some(PathBuf::from("events.json"));
         // Store audio tracks by bare filename, beside the video.
@@ -1420,6 +1628,33 @@ impl ApertureApp {
 }
 
 // ---- free functions -------------------------------------------------------
+
+/// Hide (or unhide) the window from screen-capture APIs. On Windows this uses
+/// `WDA_EXCLUDEFROMCAPTURE`, so the controller stays visible to the user but is
+/// skipped by ffmpeg's gdigrab. Best-effort — a failure just leaves the bar
+/// visible in the recording. No-op on other platforms for now.
+#[cfg(windows)]
+fn set_capture_excluded(frame: &eframe::Frame, on: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+
+    let Ok(handle) = frame.window_handle() else {
+        return;
+    };
+    if let RawWindowHandle::Win32(h) = handle.as_raw() {
+        let hwnd = HWND(h.hwnd.get() as *mut core::ffi::c_void);
+        let affinity = if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        unsafe {
+            let _ = SetWindowDisplayAffinity(hwnd, affinity);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_capture_excluded(_frame: &eframe::Frame, _on: bool) {}
 
 fn new_project_dir(name: &str) -> PathBuf {
     let stamp = SystemTime::now()
