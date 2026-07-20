@@ -37,7 +37,7 @@ fn main() -> eframe::Result<()> {
         "Aperture",
         options,
         Box::new(|cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            apply_theme(&cc.egui_ctx);
             Ok(Box::new(ApertureApp::default()))
         }),
     )
@@ -304,29 +304,50 @@ impl eframe::App for ApertureApp {
             ctx.request_repaint();
         }
 
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Aperture");
-                ui.label(egui::RichText::new("automation-first screen recorder").weak());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.screen == Screen::Editor
-                        && ui.button("← New / Home").clicked()
-                        && self.session.is_none()
-                    {
-                        self.screen = Screen::Home;
-                    }
+        egui::TopBottomPanel::top("top")
+            .frame(
+                egui::Frame::none()
+                    .fill(HEADER)
+                    .inner_margin(egui::Margin::symmetric(18.0, 12.0))
+                    .stroke(Stroke::new(1.0, BORDER)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("●").color(RECORD_RED).size(11.0));
+                    ui.add_space(3.0);
+                    ui.label(egui::RichText::new("Aperture").size(19.0).strong().color(TEXT));
+                    ui.add_space(9.0);
+                    ui.label(
+                        egui::RichText::new("automation-first screen recorder")
+                            .color(TEXT_WEAK)
+                            .size(12.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.screen == Screen::Editor
+                            && ui.button("← New / Home").clicked()
+                            && self.session.is_none()
+                        {
+                            self.screen = Screen::Home;
+                        }
+                    });
                 });
             });
-        });
 
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if self.exporting {
-                    ui.spinner();
-                }
-                ui.label(&self.status);
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::none()
+                    .fill(HEADER)
+                    .inner_margin(egui::Margin::symmetric(18.0, 8.0))
+                    .stroke(Stroke::new(1.0, BORDER)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if self.exporting {
+                        ui.spinner();
+                    }
+                    ui.label(egui::RichText::new(&self.status).color(TEXT_WEAK).size(12.0));
+                });
             });
-        });
 
         egui::CentralPanel::default().show(ctx, |ui| match self.screen {
             Screen::Home => self.home_ui(ui, ctx),
@@ -342,7 +363,7 @@ impl eframe::App for ApertureApp {
         if self.window_is_controller {
             Color32::TRANSPARENT.to_normalized_gamma_f32()
         } else {
-            Color32::from_rgb(18, 18, 20).to_normalized_gamma_f32()
+            BG.to_normalized_gamma_f32()
         }
     }
 }
@@ -351,50 +372,81 @@ impl ApertureApp {
     // ---- Home / recording ------------------------------------------------
 
     fn home_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.add_space(20.0);
-        ui.vertical_centered(|ui| {
-            ui.set_max_width(780.0);
+        self.ensure_sources();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(22.0);
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(720.0);
+                ui.scope(|ui| {
+                    ui.set_width(720.0);
 
-            self.ensure_sources();
+                    ui.label(egui::RichText::new("New recording").size(24.0).strong());
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new("Pick what to capture, then start.")
+                            .color(TEXT_WEAK),
+                    );
+                    ui.add_space(16.0);
 
-            ui.heading("New recording");
-            ui.add_space(12.0);
-            egui::Grid::new("rec").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-                ui.label("Project name");
-                ui.text_edit_singleline(&mut self.project_name);
-                ui.end_row();
+                    // Project + frame rate.
+                    card(ui, |ui| {
+                        egui::Grid::new("rec")
+                            .num_columns(2)
+                            .min_col_width(120.0)
+                            .spacing([14.0, 12.0])
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new("Project name").color(TEXT_WEAK));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.project_name)
+                                        .desired_width(360.0),
+                                );
+                                ui.end_row();
 
-                ui.label("Frame rate");
-                ui.add(egui::DragValue::new(&mut self.fps).range(15.0..=120.0).suffix(" fps"));
-                ui.end_row();
+                                ui.label(egui::RichText::new("Frame rate").color(TEXT_WEAK));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.fps)
+                                        .range(15.0..=120.0)
+                                        .suffix(" fps"),
+                                );
+                                ui.end_row();
+                            });
+                    });
+
+                    ui.add_space(12.0);
+                    self.source_picker_ui(ui, ctx);
+
+                    ui.add_space(12.0);
+                    self.audio_picker_ui(ui);
+
+                    ui.add_space(20.0);
+                    let ready = self.source_ready();
+                    ui.vertical_centered(|ui| {
+                        if ui
+                            .add_enabled(
+                                ready,
+                                cta_button(
+                                    "●  Start recording",
+                                    RECORD_RED,
+                                    Vec2::new(260.0, 46.0),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.start_recording(ctx);
+                        }
+                        ui.add_space(10.0);
+                        if ui
+                            .add(egui::Button::new("Open existing project…").frame(false))
+                            .clicked()
+                        {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                self.open_project(&dir);
+                            }
+                        }
+                    });
+                    ui.add_space(24.0);
+                });
             });
-
-            ui.add_space(12.0);
-            self.source_picker_ui(ui, ctx);
-
-            ui.add_space(12.0);
-            self.audio_picker_ui(ui);
-
-            ui.add_space(20.0);
-            let ready = self.source_ready();
-            if ui
-                .add_enabled(
-                    ready,
-                    egui::Button::new("●  Start recording").min_size(Vec2::new(220.0, 48.0)),
-                )
-                .clicked()
-            {
-                self.start_recording(ctx);
-            }
-
-            ui.add_space(24.0);
-            ui.separator();
-            ui.add_space(8.0);
-            if ui.button("Open existing project…").clicked() {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    self.open_project(&dir);
-                }
-            }
         });
     }
 
@@ -774,17 +826,22 @@ impl ApertureApp {
 
     /// Mic picker + system-audio toggle + a live "test the signal" level meter.
     fn audio_picker_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Audio:");
-            ui.label(egui::RichText::new("capture mic and/or system sound").weak());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("↻").on_hover_text("Re-scan audio devices").clicked() {
-                    self.refresh_audio_devices();
-                }
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Audio").size(13.0).strong().color(TEXT));
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("mic and/or system sound")
+                        .color(TEXT_WEAK)
+                        .size(12.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("↻").on_hover_text("Re-scan audio devices").clicked() {
+                        self.refresh_audio_devices();
+                    }
+                });
             });
-        });
-        ui.add_space(6.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.add_space(10.0);
             egui::Grid::new("audio").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label("Microphone");
                 if self.audio_inputs.is_empty() {
@@ -912,20 +969,26 @@ impl ApertureApp {
     }
 
     fn source_picker_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            ui.label("Capture:");
-            ui.selectable_value(&mut self.source_mode, SourceMode::Monitor, "Monitor");
-            ui.selectable_value(&mut self.source_mode, SourceMode::Window, "Window");
-            ui.selectable_value(&mut self.source_mode, SourceMode::Region, "Region");
-            ui.selectable_value(&mut self.source_mode, SourceMode::Desktop, "All monitors");
-            if ui.button("↻").on_hover_text("Re-scan monitors & windows").clicked() {
-                self.refresh_sources();
-            }
-        });
-        ui.add_space(8.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_min_height(180.0);
-            match self.source_mode {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Capture").size(13.0).strong().color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("↻").on_hover_text("Re-scan monitors & windows").clicked() {
+                        self.refresh_sources();
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.source_mode, SourceMode::Monitor, "Monitor");
+                ui.selectable_value(&mut self.source_mode, SourceMode::Window, "Window");
+                ui.selectable_value(&mut self.source_mode, SourceMode::Region, "Region");
+                ui.selectable_value(&mut self.source_mode, SourceMode::Desktop, "All monitors");
+            });
+            ui.add_space(10.0);
+            ui.scope(|ui| {
+                ui.set_min_height(180.0);
+                match self.source_mode {
                 SourceMode::Monitor => self.monitor_picker_ui(ui, ctx),
                 SourceMode::Window => self.window_picker_ui(ui, ctx),
                 SourceMode::Region => {
@@ -946,6 +1009,7 @@ impl ApertureApp {
                     ));
                 }
             }
+            });
         });
     }
 
@@ -1192,29 +1256,39 @@ impl ApertureApp {
 
         egui::SidePanel::right("controls")
             .resizable(false)
-            .default_width(320.0)
+            .default_width(330.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(HEADER)
+                    .inner_margin(egui::Margin::same(14.0))
+                    .stroke(Stroke::new(1.0, BORDER)),
+            )
             .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.controls_ui(ui));
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.controls_ui(ui));
             });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.center_tab, CenterTab::Edit, "✎ Edit");
-                ui.selectable_value(&mut self.center_tab, CenterTab::Preview, "▶ Preview");
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::same(14.0)))
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.center_tab, CenterTab::Edit, "  ✎ Edit  ");
+                    ui.selectable_value(&mut self.center_tab, CenterTab::Preview, "  ▶ Preview  ");
+                });
+                ui.add_space(10.0);
+                match self.center_tab {
+                    CenterTab::Edit => self.edit_canvas_ui(ui),
+                    CenterTab::Preview => self.player_ui(ui, ctx),
+                }
             });
-            ui.separator();
-            match self.center_tab {
-                CenterTab::Edit => self.edit_canvas_ui(ui),
-                CenterTab::Preview => self.player_ui(ui, ctx),
-            }
-        });
     }
 
     fn controls_ui(&mut self, ui: &mut egui::Ui) {
         let mut dirty = false;
 
-        ui.add_space(6.0);
-        ui.strong("Auto-zoom");
+        ui.add_space(2.0);
+        section_heading(ui, "Auto-zoom");
         ui.horizontal(|ui| {
             ui.add(egui::Slider::new(&mut self.autozoom_factor, 1.2..=3.0).text("zoom"));
         });
@@ -1243,10 +1317,9 @@ impl ApertureApp {
             );
         }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.strong("Redaction");
-        ui.label(egui::RichText::new("Drag on the preview to add.").weak());
+        ui.add_space(16.0);
+        section_heading(ui, "Redaction");
+        ui.label(egui::RichText::new("Drag on the preview to add.").color(TEXT_WEAK));
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.redaction_style, RedactionStyle::Blur, "Blur");
             ui.selectable_value(&mut self.redaction_style, RedactionStyle::Pixelate, "Pixelate");
@@ -1271,9 +1344,8 @@ impl ApertureApp {
             dirty = true;
         }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.strong("Style");
+        ui.add_space(16.0);
+        section_heading(ui, "Style");
         egui::ComboBox::from_label("Background")
             .selected_text(match self.bg_mode {
                 0 => "None",
@@ -1308,9 +1380,8 @@ impl ApertureApp {
                 .changed();
         }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.strong("Output");
+        ui.add_space(16.0);
+        section_heading(ui, "Output");
         if let Some(p) = self.project.as_mut() {
             ui.horizontal(|ui| {
                 dirty |= ui
@@ -1335,10 +1406,13 @@ impl ApertureApp {
             p.output.height = self.out_height;
         }
 
-        ui.add_space(16.0);
+        ui.add_space(18.0);
         let can_export = !self.exporting && self.project.is_some();
         if ui
-            .add_enabled(can_export, egui::Button::new("⬇  Export video…").min_size(Vec2::new(200.0, 40.0)))
+            .add_enabled(
+                can_export,
+                cta_button("⬇  Export video…", ACCENT, Vec2::new(220.0, 42.0)),
+            )
             .clicked()
         {
             self.begin_export();
@@ -2075,11 +2149,111 @@ fn extract_poster(raw: &Path, png: &Path) -> Option<(Vec<u8>, usize, usize)> {
 
 const ACCENT: Color32 = Color32::from_rgb(90, 170, 255);
 
+// ---- Design system --------------------------------------------------------
+// A dark palette derived from the recording-bar vocabulary: layered charcoals
+// (body < header < card), a soft border, light text, and the record red.
+const BG: Color32 = Color32::from_rgb(20, 20, 23); // window / central body
+const HEADER: Color32 = Color32::from_rgb(30, 30, 34); // top + status bars
+const CARD: Color32 = Color32::from_rgb(38, 38, 43); // panels, inputs, buttons
+const CARD_HOVER: Color32 = Color32::from_rgb(50, 50, 57);
+const BORDER: Color32 = Color32::from_rgb(54, 54, 62);
+const TEXT: Color32 = Color32::from_rgb(233, 233, 238);
+const TEXT_WEAK: Color32 = Color32::from_rgb(150, 152, 160);
+const RECORD_RED: Color32 = Color32::from_rgb(228, 68, 41);
+
 // Recording-controller geometry (logical points).
 const CTRL_PILL_W: f32 = 60.0;
 const CTRL_PILL_H: f32 = 224.0;
 const CTRL_CHIP_W: f32 = 68.0;
 const CTRL_CHIP_GAP: f32 = 7.0;
+
+/// Install the app-wide dark theme: palette, widget styling, rounding, spacing,
+/// and type scale. The recording controller paints itself, so this governs the
+/// main window (home + editor).
+fn apply_theme(ctx: &egui::Context) {
+    use egui::{FontId, Margin, TextStyle};
+
+    let mut v = egui::Visuals::dark();
+    v.override_text_color = Some(TEXT);
+    v.panel_fill = BG;
+    v.window_fill = CARD;
+    v.window_stroke = Stroke::new(1.0, BORDER);
+    v.window_rounding = Rounding::same(12.0);
+    v.extreme_bg_color = Color32::from_rgb(15, 15, 17); // text-edit / slider trough
+    v.faint_bg_color = Color32::from_rgb(30, 30, 34); // striped rows
+    v.hyperlink_color = ACCENT;
+    v.selection = egui::style::Selection {
+        bg_fill: Color32::from_rgba_unmultiplied(90, 170, 255, 70),
+        stroke: Stroke::new(1.0, ACCENT),
+    };
+
+    let round = Rounding::same(8.0);
+    let set = |w: &mut egui::style::WidgetVisuals,
+               bg: Color32,
+               stroke: Color32,
+               fg: Color32| {
+        w.bg_fill = bg;
+        w.weak_bg_fill = bg;
+        w.bg_stroke = Stroke::new(1.0, stroke);
+        w.fg_stroke = Stroke::new(1.0, fg);
+        w.rounding = round;
+    };
+    set(&mut v.widgets.noninteractive, CARD, BORDER, TEXT);
+    set(&mut v.widgets.inactive, CARD, BORDER, TEXT);
+    set(&mut v.widgets.hovered, CARD_HOVER, Color32::from_rgb(92, 92, 102), TEXT);
+    set(&mut v.widgets.active, Color32::from_rgb(60, 60, 68), ACCENT, TEXT);
+    set(&mut v.widgets.open, CARD_HOVER, BORDER, TEXT);
+    // Labels/read-only text shouldn't be boxed in the card fill.
+    v.widgets.noninteractive.bg_fill = Color32::TRANSPARENT;
+    v.widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
+    v.widgets.noninteractive.bg_stroke = Stroke::NONE;
+
+    ctx.style_mut(|s| {
+        s.visuals = v;
+        s.spacing.item_spacing = Vec2::new(10.0, 8.0);
+        s.spacing.button_padding = Vec2::new(12.0, 7.0);
+        s.spacing.interact_size.y = 30.0;
+        s.spacing.window_margin = Margin::same(0.0);
+        s.text_styles = [
+            (TextStyle::Heading, FontId::proportional(21.0)),
+            (TextStyle::Body, FontId::proportional(14.0)),
+            (TextStyle::Button, FontId::proportional(14.0)),
+            (TextStyle::Small, FontId::proportional(11.0)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+        ]
+        .into();
+    });
+}
+
+/// A rounded, bordered content card in the panel-vocabulary.
+fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::none()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(egui::Margin::same(14.0))
+        .show(ui, add)
+        .inner
+}
+
+/// A small, bright section heading used at the top of a card.
+fn section_heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(13.0).strong().color(TEXT));
+    ui.add_space(8.0);
+}
+
+/// A filled, rounded call-to-action button (record red, export blue, …).
+fn cta_button(label: &str, fill: Color32, size: Vec2) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(label)
+            .size(15.0)
+            .strong()
+            .color(Color32::from_rgb(245, 245, 247)),
+    )
+    .fill(fill)
+    .min_size(size)
+    .rounding(Rounding::same(10.0))
+}
 
 /// Decode a PNG file into an egui texture.
 fn load_png(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
