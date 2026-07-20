@@ -1,0 +1,31 @@
+---
+id: 3XrOX5u0YQ7UsWLsKppM5K
+version: 2
+---
+
+# Capture Flow
+
+During recording, the pan and zoom must feel smooth and ensure that the viewer clearly and comfortably sees what the author needs them to see.
+
+This is inherintly tricky to automate, so our base rules are-
+
+-   When zooming to a screen edge or corner, do it smoothly. Do not collide with the screen edge and then "bounce reconcile" to get the camera in the right position. Zoom and pan smoothly directly to that edge/corner position instead.
+    
+-   When the user moves the mouse, there is no camera impact
+    
+-   When the user clicks into an input field, or form type element, or button ( most any normal application click ), the camera should zoom to center on that point, ideally easing so that the pan/zoom is complete just prior to the click occurring
+    
+-   When a window is moved or dragged
+    
+    -   A quick drag and release < 3 sec should zoom out to the window itself where it lands
+        
+    -   A longer drag and release should zoom out to the screen, and hold there until a different interaction triggers a different camera response
+        
+
+<p></p>
+
+<p></p>
+
+<p></p>
+
+<p></p>
