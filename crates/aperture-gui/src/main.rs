@@ -16,20 +16,30 @@ use aperture_capture::{
 use aperture_core::{Aspect, Background, Project, Rect as SRect, RedactionStyle};
 use aperture_project as ops;
 use chrono::TimeZone;
-use eframe::egui::{self, Color32, Pos2, Rect as ERect, Sense, Stroke, Vec2, ViewportCommand};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Pos2, Rect as ERect, Rounding, Sense, Shape, Stroke, UiBuilder,
+    Vec2, ViewportCommand,
+};
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 780.0])
             .with_min_inner_size([900.0, 600.0])
+            // Transparent so the recording controller's rounded corners read as
+            // rounded (the borderless window itself is a rectangle). The editor
+            // panels are opaque, so this is invisible outside the controller.
+            .with_transparent(true)
             .with_title("Aperture"),
         ..Default::default()
     };
     eframe::run_native(
         "Aperture",
         options,
-        Box::new(|_cc| Ok(Box::new(ApertureApp::default()))),
+        Box::new(|cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            Ok(Box::new(ApertureApp::default()))
+        }),
     )
 }
 
@@ -46,6 +56,14 @@ enum RecState {
     Idle,
     Recording,
     Paused,
+}
+
+/// A destructive controller action awaiting a second click. While one is armed,
+/// a confirm chip flies out to the right of the bar.
+#[derive(PartialEq, Clone, Copy)]
+enum Confirm {
+    Restart,
+    Trash,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -89,11 +107,13 @@ struct ApertureApp {
     pauses: Vec<(f64, f64)>,
     /// Start of an in-progress pause, if currently paused.
     pause_open: Option<f64>,
-    /// Whether Restart is showing its inline discard confirmation.
-    confirm_restart: bool,
+    /// A destructive action (Restart/Trash) armed and awaiting a second click.
+    confirm: Option<Confirm>,
     /// Tracks whether the window is currently morphed into the controller, so
     /// the enter/exit transitions each fire exactly once.
     window_is_controller: bool,
+    /// Current controller window width; widened while a confirm chip is shown.
+    ctrl_width: f32,
 
     // Source picker
     source_mode: SourceMode,
@@ -164,8 +184,9 @@ impl Default for ApertureApp {
             rec_state: RecState::Idle,
             pauses: Vec::new(),
             pause_open: None,
-            confirm_restart: false,
+            confirm: None,
             window_is_controller: false,
+            ctrl_width: 84.0,
             source_mode: SourceMode::Monitor,
             monitors: Vec::new(),
             windows_list: Vec::new(),
@@ -228,7 +249,22 @@ impl eframe::App for ApertureApp {
             self.window_is_controller = false;
         }
         if self.window_is_controller {
-            egui::CentralPanel::default().show(ctx, |ui| self.controller_ui(ui, ctx));
+            // Grow the (transparent) window to host the confirm chip only while
+            // one is armed, so we never leave an invisible click-blocker.
+            let want_w = if self.confirm.is_some() {
+                CTRL_PILL_W + CTRL_CHIP_W + CTRL_CHIP_GAP + 4.0
+            } else {
+                CTRL_PILL_W
+            };
+            if (self.ctrl_width - want_w).abs() > 0.5 {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(want_w, CTRL_PILL_H)));
+                self.ctrl_width = want_w;
+            }
+            // Transparent panel so the rounded bar (painted in controller_ui)
+            // shows against the transparent window corners.
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(ctx, |ui| self.controller_ui(ui, ctx));
             ctx.request_repaint(); // keep the elapsed timer ticking
             return;
         }
@@ -270,6 +306,18 @@ impl eframe::App for ApertureApp {
             Screen::Home => self.home_ui(ui, ctx),
             Screen::Editor => self.editor_ui(ui, ctx),
         });
+    }
+
+    /// Clear to fully transparent while morphed into the controller so the pill's
+    /// rounded corners actually read as rounded; opaque otherwise. (eframe's
+    /// default clear is semi-transparent dark, which renders the corners as dark
+    /// squares.)
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.window_is_controller {
+            Color32::TRANSPARENT.to_normalized_gamma_f32()
+        } else {
+            Color32::from_rgb(18, 18, 20).to_normalized_gamma_f32()
+        }
     }
 }
 
@@ -347,7 +395,6 @@ impl ApertureApp {
                 self.record_started = Some(Instant::now());
                 self.pauses.clear();
                 self.pause_open = None;
-                self.confirm_restart = false;
                 self.rec_state = RecState::Recording;
                 self.status = "Recording…".into();
                 ctx.request_repaint();
@@ -381,6 +428,7 @@ impl ApertureApp {
     /// Toggle pause/resume. Capture keeps running; we only record the span so
     /// it can be cut out at Stop (see `aperture_capture::splice_out_pauses`).
     fn toggle_pause(&mut self) {
+        self.confirm = None;
         match self.rec_state {
             RecState::Recording => {
                 self.pause_open = Some(self.raw_elapsed());
@@ -398,9 +446,9 @@ impl ApertureApp {
         }
     }
 
-    /// Discard everything captured so far and start a brand-new recording,
-    /// staying in the controller. Wired to Restart's confirmation.
-    fn restart_recording(&mut self, ctx: &egui::Context) {
+    /// Throw away the current session + its files without keeping anything.
+    fn discard_session(&mut self) {
+        self.confirm = None;
         if let Some(session) = self.session.take() {
             let _ = session.stop(); // finalize then throw away
         }
@@ -411,19 +459,32 @@ impl ApertureApp {
         self.record_started = None;
         self.pauses.clear();
         self.pause_open = None;
-        self.confirm_restart = false;
+    }
+
+    /// Restart (↻): discard everything captured so far and immediately start a
+    /// brand-new recording, staying in the controller.
+    fn restart_recording(&mut self, ctx: &egui::Context) {
+        self.discard_session();
         // Re-arm; start_recording flips rec_state back to Recording on success.
         self.start_recording(ctx);
     }
 
+    /// Trash (🗑): cancel — discard everything and leave the controller for Home.
+    fn cancel_recording(&mut self) {
+        self.discard_session();
+        self.rec_state = RecState::Idle; // restores the window; screen stays Home
+        self.status = "Recording discarded.".into();
+    }
+
     /// Morph the main window into a small always-on-top vertical bar docked at
     /// the left of the active monitor, and hide it from screen capture.
-    fn enter_controller_window(&self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let (w, h) = (76.0_f32, 300.0_f32);
-        let (x, y) = self.controller_origin(h);
+    fn enter_controller_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let (x, y) = self.controller_origin(CTRL_PILL_H);
+        self.confirm = None;
+        self.ctrl_width = CTRL_PILL_W;
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(w, h)));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(CTRL_PILL_W, CTRL_PILL_H)));
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
         set_capture_excluded(frame, true);
     }
@@ -454,62 +515,139 @@ impl ApertureApp {
         }
     }
 
-    /// The Loom-style vertical controller shown while recording.
+    /// The Loom-style vertical controller shown while recording. Everything is
+    /// vector-drawn so it matches the reference exactly regardless of fonts.
     fn controller_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Charcoal pill anchored to the left; the window may be wider to host a
+        // confirm chip, and the extra area stays transparent.
+        let full = ui.max_rect();
+        let pill = ERect::from_min_size(full.min, Vec2::new(CTRL_PILL_W, full.height()));
+        ui.painter()
+            .rect_filled(pill, Rounding::same(17.0), Color32::from_rgb(38, 38, 42));
+
         let paused = self.rec_state == RecState::Paused;
-        ui.vertical_centered(|ui| {
-            ui.add_space(8.0);
-            let dot = if paused {
-                Color32::from_rgb(230, 200, 60)
-            } else {
-                Color32::from_rgb(230, 70, 70)
-            };
-            ui.label(egui::RichText::new("●").color(dot).size(20.0));
-            let t = self.effective_elapsed() as u64;
-            ui.label(egui::RichText::new(format!("{:02}:{:02}", t / 60, t % 60)).monospace());
-            if paused {
-                ui.label(egui::RichText::new("paused").weak().small());
-            }
-            ui.add_space(10.0);
+        // Screen-rect of whichever destructive icon is currently armed, so the
+        // confirm chip can line up with it.
+        let mut armed_rect: Option<ERect> = None;
 
-            let bw = Vec2::new(60.0, 34.0);
-            let plabel = if paused { "▶" } else { "⏸" };
-            let ptip = if paused { "Resume" } else { "Pause" };
-            if ui.add_sized(bw, egui::Button::new(plabel)).on_hover_text(ptip).clicked() {
-                self.toggle_pause();
-            }
-            ui.add_space(4.0);
-            if ui
-                .add_sized(bw, egui::Button::new("■"))
-                .on_hover_text("Stop & edit")
-                .clicked()
-            {
-                self.stop_recording(ctx);
-            }
-            ui.add_space(8.0);
+        ui.allocate_new_ui(UiBuilder::new().max_rect(pill), |ui| {
+            egui::Frame::none()
+                .inner_margin(egui::Margin::symmetric(8.0, 8.0))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    ui.vertical_centered(|ui| {
+                        // Drag handle: three dots. Press-drag moves the window.
+                        let (hrect, hresp) = ui
+                            .allocate_exact_size(Vec2::new(34.0, 12.0), Sense::click_and_drag());
+                        if hresp.drag_started_by(egui::PointerButton::Primary) {
+                            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        }
+                        let dot = if hresp.hovered() {
+                            Color32::from_rgb(150, 150, 158)
+                        } else {
+                            Color32::from_rgb(105, 105, 114)
+                        };
+                        let cy = hrect.center().y;
+                        for dx in [-6.0, 0.0, 6.0] {
+                            ui.painter()
+                                .circle_filled(Pos2::new(hrect.center().x + dx, cy), 1.6, dot);
+                        }
+                        ui.add_space(6.0);
 
-            if self.confirm_restart {
-                ui.label(
-                    egui::RichText::new("discard?")
-                        .small()
-                        .color(Color32::from_rgb(230, 120, 120)),
-                );
-                ui.horizontal(|ui| {
-                    if ui.button("✓").on_hover_text("Discard & restart").clicked() {
-                        self.restart_recording(ctx);
-                    }
-                    if ui.button("✕").on_hover_text("Cancel").clicked() {
-                        self.confirm_restart = false;
-                    }
+                        // Timer, e.g. "0:10".
+                        let t = self.effective_elapsed() as u64;
+                        ui.label(
+                            egui::RichText::new(format!("{}:{:02}", t / 60, t % 60))
+                                .color(Color32::from_rgb(240, 240, 243))
+                                .size(14.0)
+                                .strong(),
+                        );
+                        ui.add_space(10.0);
+
+                        // Stop — the prominent red button.
+                        if big_button(ui, Color32::from_rgb(228, 68, 41), Icon::Stop)
+                            .on_hover_text("Stop & edit")
+                            .clicked()
+                        {
+                            self.stop_recording(ctx);
+                        }
+                        ui.add_space(8.0);
+
+                        // Pause / Resume — slate button.
+                        let (icon, tip) = if paused {
+                            (Icon::Play, "Resume")
+                        } else {
+                            (Icon::Pause, "Pause")
+                        };
+                        if big_button(ui, Color32::from_rgb(90, 106, 112), icon)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            self.toggle_pause();
+                        }
+                        ui.add_space(11.0);
+
+                        // Restart — arms a confirm chip (second click commits).
+                        let reload = icon_button(ui, Icon::Reload)
+                            .on_hover_text("Restart — discard & re-record");
+                        if reload.clicked() {
+                            self.confirm = toggle_confirm(self.confirm, Confirm::Restart);
+                        }
+                        if self.confirm == Some(Confirm::Restart) {
+                            armed_rect = Some(reload.rect);
+                        }
+                        ui.add_space(10.0);
+
+                        // Divider.
+                        let (drect, _) =
+                            ui.allocate_exact_size(Vec2::new(31.0, 1.0), Sense::hover());
+                        let y = drect.center().y;
+                        ui.painter().line_segment(
+                            [Pos2::new(drect.left(), y), Pos2::new(drect.right(), y)],
+                            Stroke::new(1.0, Color32::from_rgb(72, 72, 80)),
+                        );
+                        ui.add_space(10.0);
+
+                        // Trash — arms a confirm chip (second click commits).
+                        let trash =
+                            icon_button(ui, Icon::Trash).on_hover_text("Cancel & delete");
+                        if trash.clicked() {
+                            self.confirm = toggle_confirm(self.confirm, Confirm::Trash);
+                        }
+                        if self.confirm == Some(Confirm::Trash) {
+                            armed_rect = Some(trash.rect);
+                        }
+                    });
                 });
-            } else if ui
-                .add_sized(bw, egui::Button::new("↻"))
-                .on_hover_text("Restart (discard & re-record)")
-                .clicked()
-            {
-                self.confirm_restart = true;
-            }
         });
+
+        // Confirm chip: flies out to the right of the armed icon.
+        if let (Some(kind), Some(arect)) = (self.confirm, armed_rect) {
+            let chip = ERect::from_min_size(
+                Pos2::new(pill.right() + CTRL_CHIP_GAP, arect.center().y - 12.0),
+                Vec2::new(CTRL_CHIP_W, 24.0),
+            );
+            let resp = ui.interact(chip, egui::Id::new("ctrl-confirm"), Sense::click());
+            let (base, label) = match kind {
+                Confirm::Restart => (Color32::from_rgb(64, 64, 72), "Confirm restart"),
+                Confirm::Trash => (Color32::from_rgb(150, 44, 40), "Confirm delete"),
+            };
+            let fill = if resp.hovered() { lighten(base, 20) } else { base };
+            ui.painter().rect_filled(chip, Rounding::same(7.0), fill);
+            ui.painter().text(
+                chip.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(10.0),
+                Color32::from_rgb(245, 245, 247),
+            );
+            if resp.clicked() {
+                match kind {
+                    Confirm::Restart => self.restart_recording(ctx),
+                    Confirm::Trash => self.cancel_recording(),
+                }
+            }
+        }
     }
 
     // ---- source picker ---------------------------------------------------
@@ -916,7 +1054,7 @@ impl ApertureApp {
             self.pauses.push((s, self.raw_elapsed()));
         }
         self.record_started = None;
-        self.confirm_restart = false;
+        self.confirm = None;
         self.rec_state = RecState::Idle;
         self.status = "Finishing capture…".into();
 
@@ -1656,6 +1794,158 @@ fn set_capture_excluded(frame: &eframe::Frame, on: bool) {
 #[cfg(not(windows))]
 fn set_capture_excluded(_frame: &eframe::Frame, _on: bool) {}
 
+// ---- recording-controller icons (all vector-drawn) ------------------------
+
+/// Which glyph a controller button paints.
+#[derive(Clone, Copy)]
+enum Icon {
+    Stop,
+    Pause,
+    Play,
+    Reload,
+    Trash,
+}
+
+/// Arm `kind`, or disarm if it's already the armed action (click-again cancels).
+fn toggle_confirm(current: Option<Confirm>, kind: Confirm) -> Option<Confirm> {
+    if current == Some(kind) {
+        None
+    } else {
+        Some(kind)
+    }
+}
+
+/// Lighten a colour channel-wise (used for button hover).
+fn lighten(c: Color32, amt: u8) -> Color32 {
+    Color32::from_rgb(
+        c.r().saturating_add(amt),
+        c.g().saturating_add(amt),
+        c.b().saturating_add(amt),
+    )
+}
+
+/// A large filled rounded-square action button with a white vector icon.
+fn big_button(ui: &mut egui::Ui, fill: Color32, icon: Icon) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(41.0, 38.0), Sense::click());
+    let fill = if resp.hovered() { lighten(fill, 22) } else { fill };
+    let white = Color32::from_rgb(245, 245, 247);
+    let painter = ui.painter();
+    painter.rect_filled(rect, Rounding::same(11.0), fill);
+    match icon {
+        Icon::Stop => {
+            let s = rect.height() * 0.40;
+            let sq = ERect::from_center_size(rect.center(), Vec2::splat(s));
+            painter.rect_filled(sq, Rounding::same(4.0), white);
+        }
+        Icon::Pause => draw_pause(painter, rect, white),
+        Icon::Play => draw_play(painter, rect, white),
+        _ => {}
+    }
+    resp
+}
+
+/// A borderless icon-only button (restart, trash) that brightens on hover.
+fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 21.0), Sense::click());
+    let col = if resp.hovered() {
+        Color32::from_rgb(238, 238, 242)
+    } else {
+        Color32::from_rgb(178, 180, 188)
+    };
+    let painter = ui.painter();
+    match icon {
+        Icon::Reload => draw_reload(painter, rect, col),
+        Icon::Trash => draw_trash(painter, rect, col),
+        _ => {}
+    }
+    resp
+}
+
+/// Two rounded vertical bars (pause).
+fn draw_pause(p: &egui::Painter, rect: ERect, col: Color32) {
+    let c = rect.center();
+    let bar_h = rect.height() * 0.42;
+    let (bar_w, gap) = (4.0, 4.0);
+    let off = (bar_w + gap) / 2.0;
+    for dx in [-off, off] {
+        let br = ERect::from_center_size(c + Vec2::new(dx, 0.0), Vec2::new(bar_w, bar_h));
+        p.rect_filled(br, Rounding::same(1.8), col);
+    }
+}
+
+/// A right-pointing triangle (resume/play).
+fn draw_play(p: &egui::Painter, rect: ERect, col: Color32) {
+    let c = rect.center();
+    let s = rect.height() * 0.44;
+    let pts = vec![
+        c + Vec2::new(-s * 0.34, -s * 0.5),
+        c + Vec2::new(-s * 0.34, s * 0.5),
+        c + Vec2::new(s * 0.5, 0.0),
+    ];
+    p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+}
+
+/// A clockwise circular arrow (restart), gap at top with an arrowhead.
+fn draw_reload(p: &egui::Painter, rect: ERect, col: Color32) {
+    let c = rect.center();
+    let r = rect.height().min(rect.width()) * 0.34;
+    let a0 = (-35.0f32).to_radians();
+    let sweep = (300.0f32).to_radians();
+    let n = 48;
+    let pts: Vec<Pos2> = (0..=n)
+        .map(|i| {
+            let a = a0 + sweep * (i as f32 / n as f32);
+            c + Vec2::new(a.cos() * r, a.sin() * r)
+        })
+        .collect();
+    p.add(Shape::line(pts, Stroke::new(1.7, col)));
+    // Arrowhead at the arc's end, aligned to the clockwise tangent.
+    let ae = a0 + sweep;
+    let end = c + Vec2::new(ae.cos() * r, ae.sin() * r);
+    let tan = Vec2::new(-ae.sin(), ae.cos()).normalized();
+    let nor = Vec2::new(tan.y, -tan.x);
+    let ah = 3.9;
+    let tip = end + tan * (ah * 0.9);
+    let back = end - tan * (ah * 0.5);
+    let pts = vec![tip, back + nor * ah, back - nor * ah];
+    p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+}
+
+/// A thin trash-can outline (cancel & delete).
+fn draw_trash(p: &egui::Painter, rect: ERect, col: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.35, col);
+    let h = rect.height() * 0.80;
+    let bw = h * 0.60;
+    let half = bw / 2.0;
+    let (top, bot) = (c.y - h / 2.0, c.y + h / 2.0);
+    let lid_y = top + h * 0.20;
+    // Handle above the lid.
+    let hh = bw * 0.20;
+    p.line_segment(
+        [Pos2::new(c.x - hh, top + h * 0.04), Pos2::new(c.x + hh, top + h * 0.04)],
+        stroke,
+    );
+    // Lid, a touch wider than the body.
+    p.line_segment(
+        [Pos2::new(c.x - half - 2.0, lid_y), Pos2::new(c.x + half + 2.0, lid_y)],
+        stroke,
+    );
+    // Open-topped, slightly tapered body.
+    let body_top = lid_y + h * 0.04;
+    let tl = Pos2::new(c.x - half * 0.88, body_top);
+    let tr = Pos2::new(c.x + half * 0.88, body_top);
+    let bl = Pos2::new(c.x - half * 0.66, bot);
+    let br = Pos2::new(c.x + half * 0.66, bot);
+    p.add(Shape::line(vec![tl, bl, br, tr], stroke));
+    // Two inner ribs.
+    let rib = Stroke::new(1.05, col);
+    let (ry0, ry1) = (body_top + h * 0.12, bot - h * 0.10);
+    for dx in [-bw * 0.16, bw * 0.16] {
+        p.line_segment([Pos2::new(c.x + dx, ry0), Pos2::new(c.x + dx, ry1)], rib);
+    }
+}
+
 fn new_project_dir(name: &str) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1717,6 +2007,12 @@ fn extract_poster(raw: &Path, png: &Path) -> Option<(Vec<u8>, usize, usize)> {
 }
 
 const ACCENT: Color32 = Color32::from_rgb(90, 170, 255);
+
+// Recording-controller geometry (logical points).
+const CTRL_PILL_W: f32 = 60.0;
+const CTRL_PILL_H: f32 = 224.0;
+const CTRL_CHIP_W: f32 = 106.0;
+const CTRL_CHIP_GAP: f32 = 7.0;
 
 /// Decode a PNG file into an egui texture.
 fn load_png(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
